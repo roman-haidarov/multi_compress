@@ -280,4 +280,42 @@ class TestMultiCompress < Minitest::Test
       assert_equal @data, decompressed, "#{algo} dictionary compression failed"
     end
   end
+
+  def test_zstd_cached_decompressor_does_not_reuse_dictionary_after_streaming_decode
+    dictionary, stream_frame, dictionary_frame = zstd_dictionary_frames
+
+    assert_equal @data, MultiCompress.decompress(stream_frame, algo: :zstd, dictionary: dictionary)
+    assert_raises(MultiCompress::DataError) do
+      MultiCompress.decompress(dictionary_frame, algo: :zstd)
+    end
+  end
+
+  def test_zstd_cached_decompressor_does_not_reuse_dictionary_after_failed_streaming_decode
+    dictionary, stream_frame, dictionary_frame = zstd_dictionary_frames
+
+    assert_raises(MultiCompress::DataError) do
+      MultiCompress.decompress(stream_frame, algo: :zstd, dictionary: dictionary, max_output_size: 16)
+    end
+    assert_raises(MultiCompress::DataError) do
+      MultiCompress.decompress(dictionary_frame, algo: :zstd)
+    end
+    assert_equal @data, MultiCompress.decompress(dictionary_frame, algo: :zstd, dictionary: dictionary)
+  end
+
+  private
+
+  def zstd_dictionary_frames
+    samples = Array.new(500) do |i|
+      %({"id":#{i},"user":"u#{i % 37}","status":"active","score":#{i * 7919 % 10_007}})
+    end
+    dictionary = MultiCompress::Zstd.train_dictionary(samples, size: 2048)
+    refute_equal 0, dictionary.zstd_id, "test needs a formatted dictionary with an ID"
+
+    deflater = MultiCompress::Deflater.new(algo: :zstd, dictionary: dictionary)
+    stream_frame = deflater.write(@data) + deflater.finish
+    deflater.close
+    dictionary_frame = MultiCompress.compress(@data, algo: :zstd, dictionary: dictionary)
+
+    [dictionary, stream_frame, dictionary_frame]
+  end
 end

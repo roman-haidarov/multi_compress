@@ -54,14 +54,20 @@ fi
 echo "[sanitize] Using libasan: $LIBASAN"
 
 echo "[sanitize] Cleaning previous build artifacts..."
+rm -rf tmp/
 rm -f ext/multi_compress/*.o \
       ext/multi_compress/Makefile \
       lib/multi_compress/multi_compress.so
 
 echo "[sanitize] Compiling extension with -fsanitize=address,undefined..."
-CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -g -O1" \
-LDFLAGS="-fsanitize=address,undefined" \
-bundle exec rake compile
+bundle exec rake compile -- \
+  --with-cflags="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -g -O1" \
+  --with-ldflags="-fsanitize=address,undefined"
+
+if ! nm -D lib/multi_compress/multi_compress.so | grep __asan >/dev/null; then
+  echo "[sanitize] extension is not instrumented with ASAN; refusing to run tests" >&2
+  exit 1
+fi
 
 # ASAN options:
 #   detect_leaks=0    — suppress leak reporter (Ruby is expected to leak at exit)
@@ -73,6 +79,7 @@ bundle exec rake compile
 export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:abort_on_error=1:symbolize=1:protect_shadow_gap=0:verify_asan_link_order=0"
 export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1:symbolize=1"
 export LD_PRELOAD="$LIBASAN"
+export MT_CPU="${MT_CPU:-1}"
 
 if [ "$#" -eq 0 ]; then
   echo "[sanitize] Running full test suite..."

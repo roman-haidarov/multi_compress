@@ -48,6 +48,8 @@ module MultiCompress
           chunk = read_compressed_chunk
           if chunk.nil? || chunk.empty?
             @eof = true
+            final = @inflater.finish
+            buffer_append(final) if final && !final.empty?
             break
           end
           decompressed = @inflater.write(chunk)

@@ -184,10 +184,7 @@ static size_t zstd_decompress_cached(void *dst, size_t dst_cap, const void *src,
         return 0;
     }
 
-    if (ddict)
-        return ZSTD_decompress_usingDDict(dctx, dst, dst_cap, src, src_len, ddict);
-
-    return ZSTD_decompressDCtx(dctx, dst, dst_cap, src, src_len);
+    return ZSTD_decompress_usingDDict(dctx, dst, dst_cap, src, src_len, ddict);
 }
 
 _Static_assert(ALGO_BROTLI == MC_NUM_ALGOS - 1,
@@ -1618,6 +1615,75 @@ static VALUE zstd_single_frame_info(VALUE self, VALUE data) {
     return result;
 }
 
+typedef struct {
+    ZSTD_DCtx *dctx;
+    ZSTD_DDict *ddict;
+    const char *src;
+    size_t src_len;
+    limits_config_t limits;
+} zstd_unknown_size_args_t;
+
+static VALUE zstd_decompress_unknown_size_body(VALUE arg) {
+    zstd_unknown_size_args_t *a = (zstd_unknown_size_args_t *)arg;
+    ZSTD_DCtx *dctx = a->dctx;
+    const size_t max_out = a->limits.max_output_size;
+    const size_t hard_cap = max_out == SIZE_MAX ? SIZE_MAX : max_out + 1;
+
+    size_t r = ZSTD_DCtx_reset(dctx, ZSTD_reset_session_and_parameters);
+    if (ZSTD_isError(r))
+        rb_raise(eError, "zstd dctx reset: %s", ZSTD_getErrorName(r));
+    if (a->ddict) {
+        r = ZSTD_DCtx_refDDict(dctx, a->ddict);
+        if (ZSTD_isError(r))
+            rb_raise(eError, "zstd dict ref: %s", ZSTD_getErrorName(r));
+    }
+
+    size_t alloc_size = (a->src_len > max_out / 8) ? max_out : a->src_len * 8;
+    if (alloc_size < 4096)
+        alloc_size = 4096;
+    if (alloc_size > hard_cap)
+        alloc_size = hard_cap;
+
+    VALUE dst = rb_binary_str_buf_reserve(alloc_size);
+    size_t total_out = 0;
+    ZSTD_inBuffer input = {a->src, a->src_len, 0};
+
+    for (;;) {
+        if (total_out >= alloc_size) {
+            if (alloc_size >= hard_cap)
+                rb_raise(eDataError, "decompressed output exceeds limit (%zu bytes)", max_out);
+            alloc_size = alloc_size > hard_cap / 2 ? hard_cap : alloc_size * 2;
+            grow_binary_str(dst, total_out, alloc_size);
+        }
+
+        size_t out_cap = alloc_size - total_out;
+        ZSTD_outBuffer output = {RSTRING_PTR(dst) + total_out, out_cap, 0};
+        size_t ret = ZSTD_decompressStream(dctx, &output, &input);
+        if (ZSTD_isError(ret))
+            rb_raise(eDataError, "zstd decompress: %s", ZSTD_getErrorName(ret));
+        total_out = checked_add_size(total_out, output.pos,
+                                     "decompressed output exceeds representable size");
+        enforce_output_and_ratio_limits(total_out, a->src_len, max_out,
+                                        a->limits.max_ratio_enabled, a->limits.max_ratio);
+
+        if (ret == 0) {
+            if (input.pos == input.size)
+                break;
+            continue;
+        }
+        if (input.pos == input.size && output.pos < out_cap)
+            rb_raise(eDataError, "zstd decompress: truncated input (incomplete frame)");
+    }
+
+    rb_binary_str_set_len(dst, total_out);
+    return dst;
+}
+
+static VALUE zstd_tls_dctx_release(VALUE arg) {
+    ZSTD_DCtx_reset((ZSTD_DCtx *)(uintptr_t)arg, ZSTD_reset_session_and_parameters);
+    return Qnil;
+}
+
 static VALUE compress_decompress(int argc, VALUE *argv, VALUE self) {
     VALUE data, opts;
     scan_one_required_keywords(argc, argv, &data, &opts);
@@ -1740,69 +1806,21 @@ static VALUE compress_decompress(int argc, VALUE *argv, VALUE self) {
         if (!dctx)
             rb_raise(eMemError, "zstd: failed to create dctx");
 
-        {
-            size_t r = ZSTD_DCtx_reset(dctx, ZSTD_reset_session_and_parameters);
-            if (ZSTD_isError(r))
-                rb_raise(eError, "zstd dctx reset: %s", ZSTD_getErrorName(r));
-        }
-
+        zstd_unknown_size_args_t uargs = {
+            .dctx = dctx,
+            .ddict = NULL,
+            .src = src,
+            .src_len = slen,
+            .limits = limits,
+        };
         if (dict) {
-            ZSTD_DDict *ddict = dict_get_ddict(dict);
-            if (ddict) {
-                size_t r = ZSTD_DCtx_refDDict(dctx, ddict);
-                if (ZSTD_isError(r)) {
-                    rb_raise(eError, "zstd dict ref: %s", ZSTD_getErrorName(r));
-                }
-            }
+            uargs.ddict = dict_get_ddict(dict);
+            if (!uargs.ddict)
+                rb_raise(eMemError, "zstd: failed to create ddict");
         }
 
-        size_t alloc_size = (slen > limits.max_output_size / 8) ? limits.max_output_size : slen * 8;
-        if (alloc_size < 4096)
-            alloc_size = limits.max_output_size < 4096 ? limits.max_output_size : 4096;
-        if (alloc_size == 0)
-            alloc_size = limits.max_output_size;
-
-        VALUE dst = rb_binary_str_buf_reserve(alloc_size);
-        size_t total_out = 0;
-
-        ZSTD_inBuffer input = {src, slen, 0};
-        while (input.pos < input.size) {
-            if (total_out >= alloc_size) {
-                if (alloc_size >= limits.max_output_size) {
-                    rb_raise(eDataError, "decompressed output exceeds limit (%zu bytes)",
-                             limits.max_output_size);
-                }
-                size_t next_cap = alloc_size * 2;
-                if (next_cap > limits.max_output_size)
-                    next_cap = limits.max_output_size;
-                alloc_size = next_cap;
-                grow_binary_str(dst, total_out, alloc_size);
-            }
-
-            size_t remaining_budget = limits.max_output_size - total_out;
-            if (remaining_budget == 0) {
-                rb_raise(eDataError, "decompressed output exceeds limit (%zu bytes)",
-                         limits.max_output_size);
-            }
-
-            size_t out_cap = alloc_size - total_out;
-            if (out_cap > remaining_budget)
-                out_cap = remaining_budget;
-
-            ZSTD_outBuffer output = {RSTRING_PTR(dst) + total_out, out_cap, 0};
-            size_t ret = ZSTD_decompressStream(dctx, &output, &input);
-            if (ZSTD_isError(ret)) {
-                rb_raise(eDataError, "zstd decompress: %s", ZSTD_getErrorName(ret));
-            }
-            total_out = checked_add_size(total_out, output.pos,
-                                         "decompressed output exceeds representable size");
-            enforce_output_and_ratio_limits(total_out, slen, limits.max_output_size,
-                                            limits.max_ratio_enabled, limits.max_ratio);
-            if (ret == 0)
-                break;
-        }
-
-        rb_binary_str_set_len(dst, total_out);
+        VALUE dst = rb_ensure(zstd_decompress_unknown_size_body, (VALUE)&uargs,
+                              zstd_tls_dctx_release, (VALUE)(uintptr_t)dctx);
         RB_GC_GUARD(data);
         RB_GC_GUARD(dict_val);
         return dst;
@@ -2879,6 +2897,8 @@ typedef struct {
     int closed;
     int finished;
     int operation_active;
+    int stream_open;
+    int lz4_ended;
     size_t max_output_size;
     size_t total_output;
     size_t total_input;
@@ -3042,8 +3062,10 @@ static VALUE inflater_write_impl(VALUE self, VALUE chunk) {
         ZSTD_inBuffer input = {src, slen, 0};
         size_t out_cap = ZSTD_DStreamOutSize();
         size_t result_cap = out_cap > slen * 2 ? out_cap : slen * 2;
+        size_t hard_limit =
+            inf->max_output_size == SIZE_MAX ? SIZE_MAX : inf->max_output_size + 1;
         size_t remaining_total_budget =
-            inf->max_output_size > inf->total_output ? inf->max_output_size - inf->total_output : 0;
+            hard_limit > inf->total_output ? hard_limit - inf->total_output : 0;
         if (remaining_total_budget == 0)
             rb_raise(eDataError, "decompressed output exceeds limit (%zu bytes)",
                      inf->max_output_size);
@@ -3052,17 +3074,19 @@ static VALUE inflater_write_impl(VALUE self, VALUE chunk) {
         VALUE result = rb_binary_str_buf_reserve(result_cap);
         size_t result_len = 0;
         VALUE scheduler = current_fiber_scheduler();
+        size_t ret = 0;
+        int drain = 0;
 
-        while (input.pos < input.size) {
-            size_t remaining_budget = inf->max_output_size - inf->total_output - result_len;
+        while (input.pos < input.size || drain) {
+            size_t remaining_budget = remaining_total_budget - result_len;
             if (remaining_budget == 0)
                 rb_raise(eDataError, "decompressed output exceeds limit (%zu bytes)",
                          inf->max_output_size);
 
             if (result_len + out_cap > result_cap) {
                 size_t next_cap = result_cap * 2;
-                if (next_cap > inf->max_output_size - inf->total_output)
-                    next_cap = inf->max_output_size - inf->total_output;
+                if (next_cap > remaining_total_budget)
+                    next_cap = remaining_total_budget;
                 result_cap = next_cap;
                 rb_str_resize(result, result_cap);
             }
@@ -3072,7 +3096,6 @@ static VALUE inflater_write_impl(VALUE self, VALUE chunk) {
                 current_out_cap = remaining_budget;
 
             ZSTD_outBuffer output = {RSTRING_PTR(result) + result_len, current_out_cap, 0};
-            size_t ret;
 
             if (select_fiber_or_direct_mode(scheduler, input.size - input.pos,
                                             policy->fiber_stream_threshold) == WORK_EXEC_FIBER) {
@@ -3100,9 +3123,9 @@ static VALUE inflater_write_impl(VALUE self, VALUE chunk) {
                                                   "compressed input exceeds representable size");
             enforce_output_and_ratio_limits(total_output, total_input, inf->max_output_size,
                                             inf->max_ratio_enabled, inf->max_ratio);
-            if (ret == 0)
-                break;
+            drain = ret != 0 && output.pos == current_out_cap;
         }
+        inf->stream_open = ret != 0;
         inf->total_input = checked_add_size(input_accounted_before, input.pos,
                                             "compressed input exceeds representable size");
         inf->total_output = checked_add_size(inf->total_output, result_len,
@@ -3237,12 +3260,17 @@ static VALUE inflater_write_impl(VALUE self, VALUE chunk) {
         int use_fiber = has_fiber_scheduler();
         size_t fiber_counter = 0;
 
+        if (!inf->lz4_ended)
+            inf->stream_open = 1;
+
         size_t pos = inf->lz4_buf.offset;
         while (pos + 4 <= inf->lz4_buf.len) {
             const uint8_t *p = (const uint8_t *)(inf->lz4_buf.buf + pos);
             uint32_t orig_size = read_le_u32(p);
             if (orig_size == 0) {
                 inf->finished = 1;
+                inf->lz4_ended = 1;
+                inf->stream_open = 0;
                 pos += 4;
                 break;
             }
@@ -3278,6 +3306,8 @@ static VALUE inflater_write_impl(VALUE self, VALUE chunk) {
 
             result_len += dsize;
             pos += 8 + comp_size;
+            inf->lz4_ended = 0;
+            inf->stream_open = 1;
             if (use_fiber) {
                 int did_yield = 0;
                 fiber_counter = fiber_maybe_yield(fiber_counter, (size_t)dsize,
@@ -3305,12 +3335,30 @@ static VALUE inflater_write(VALUE self, VALUE chunk) {
     return stream_operation_call(&inf->operation_active, self, chunk, inflater_write_impl);
 }
 
+static void inflater_ensure_complete(inflater_t *inf) {
+    switch (inf->algo) {
+    case ALGO_ZSTD:
+        if (inf->stream_open)
+            rb_raise(eDataError, "zstd stream is truncated (incomplete frame)");
+        break;
+    case ALGO_BROTLI:
+        if (inf->total_input > 0 && !BrotliDecoderIsFinished(inf->ctx.brotli))
+            rb_raise(eDataError, "brotli stream is truncated (incomplete stream)");
+        break;
+    case ALGO_LZ4:
+        if (inf->stream_open)
+            rb_raise(eDataError, "lz4 stream is truncated (missing end marker)");
+        break;
+    }
+}
+
 static VALUE inflater_finish_impl(VALUE self, VALUE unused) {
     (void)unused;
     inflater_t *inf;
     TypedData_Get_Struct(self, inflater_t, &inflater_type, inf);
     if (inf->closed)
         rb_raise(eStreamError, "stream is closed");
+    inflater_ensure_complete(inf);
     inf->finished = 1;
     return rb_binary_str_new("", 0);
 }
@@ -3362,6 +3410,8 @@ static VALUE inflater_reset_impl(VALUE self, VALUE unused) {
     }
     inf->closed = 0;
     inf->finished = 0;
+    inf->stream_open = 0;
+    inf->lz4_ended = 0;
     inf->total_output = 0;
     inf->total_input = 0;
     return self;
@@ -3658,7 +3708,7 @@ static VALUE dict_size(VALUE self) {
     return SIZET2NUM(d->size);
 }
 
-void Init_multi_compress(void) {
+RUBY_FUNC_EXPORTED void Init_multi_compress(void) {
     binary_encoding = rb_ascii8bit_encoding();
     init_id_cache();
     crc32_init_tables();
