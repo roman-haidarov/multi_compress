@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.7.0]
+
+### Changed
+- Update vendored zstd to 1.6.0, including upstream fixes for streaming
+  decompression, dictionary compression and dictionary training. Compressed
+  output and trained dictionaries were byte-identical to 1.5.7 in our tests, and
+  data stays compatible in both directions. Rebuild and redeploy the
+  PostgreSQL extension and the MySQL UDF to get the decoder fixes in the database.
+- Streaming decoders reject truncated input: `Inflater#finish` and `Reader`
+  (`read`, `read(length)`, `gets`, `each_line`) raise `MultiCompress::DataError`
+  when a zstd, brotli or lz4 stream ends early. They used to return the partial
+  output as if it were complete.
+- zstd input without a declared content size (written by `Deflater`/`Writer` or
+  other streaming encoders): `MultiCompress.decompress` now decodes every
+  concatenated frame and raises `DataError` for a truncated frame or for garbage
+  after a frame. It used to return partial output, only the first frame, or
+  ignore the garbage. The one-shot path for a first frame with a declared content
+  size still decodes only that frame and rejects concatenated frames. `Inflater#write`
+  no longer drops the rest of a chunk after a zstd frame ends.
+- A frame compressed with a zstd dictionary always needs `dictionary:` to decode.
+  It could previously decode without one if the same thread had just decoded a
+  streaming frame with that dictionary.
+- `Inflater` reports a corrupted zstd dictionary as `Dictionary is corrupted`
+  instead of `Allocation error` (zstd 1.6.0). `compress`/`decompress` still raise
+  `MemError` ("failed to create cdict/ddict") for such a dictionary.
+
+### Fixed
+- Use-after-free of a zstd dictionary: decoding a frame without content size left
+  its `DDict` referenced on the thread-local decompression context, and a later
+  one-shot `decompress` on that thread read it after GC had freed the
+  `Dictionary`. One-shot decoding now passes the dictionary explicitly, and the
+  context is reset on every exit, including exceptions.
+- Vendored codec symbols are private in the Ruby extension and the MySQL UDF
+  (the PostgreSQL extension already used an export map). A zstd already loaded in
+  the process, such as the system libzstd pulled in by `mysql2` or linked into
+  mysqld 8, can no longer replace the bundled implementation. zstd's weak
+  `ZSTD_trace_*` hooks are compiled out.
+- `script/sanitize.sh` builds an ASAN/UBSAN-instrumented extension. mkmf ignores
+  `CFLAGS` from the environment, so the script used to run the suite on an
+  uninstrumented build.
+
 ## [0.6.1]
 
 ### Changed

@@ -253,6 +253,26 @@ end
 $CFLAGS += " -O3"
 $CFLAGS += " -DXXH_NAMESPACE=MULTICOMPRESS_"
 
+if vpath_dirs
+  if RbConfig::CONFIG["GCC"] == "yes" && try_cflags("-fvisibility=hidden", werror: false)
+    $CFLAGS += " -fvisibility=hidden"
+    puts "  vendored codec symbols: hidden"
+  elsif RUBY_PLATFORM.match?(/darwin|linux/)
+    puts "  WARNING: -fvisibility=hidden unavailable; relying on the linker export list"
+  else
+    puts "  WARNING: -fvisibility=hidden unavailable; vendored codec symbols may be exported"
+  end
+  $CPPFLAGS += " -DZSTDLIB_VISIBLE= -DZSTDERRORLIB_VISIBLE= -DZDICTLIB_VISIBLE=" \
+               " -DLZ4LIB_VISIBILITY= -DLZ4FLIB_VISIBILITY="
+  $CPPFLAGS += " -DZSTD_TRACE=0"
+
+  if RUBY_PLATFORM.include?("darwin")
+    $DLDFLAGS += " -Wl,-exported_symbols_list,#{File.join(__dir__, 'exports.darwin')}"
+  elsif RUBY_PLATFORM.include?("linux")
+    $DLDFLAGS += " -Wl,--version-script=#{File.join(__dir__, 'exports.map')}"
+  end
+end
+
 if RUBY_PLATFORM.include?("darwin") && try_cflags("-Wno-default-const-init-field-unsafe")
   $CFLAGS += " -Wno-default-const-init-field-unsafe"
 end

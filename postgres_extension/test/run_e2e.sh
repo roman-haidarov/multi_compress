@@ -28,6 +28,18 @@ if [ -z "${MCDB_POSTGRES_WORK_ROOT:-}" ]; then
   REMOVE_WORK_ROOT=1
 fi
 
+wait_for_postgres() {
+  local deadline=$(( $(date +%s) + WAIT_SECONDS ))
+  until docker exec "$CONTAINER" pg_isready -U postgres -d postgres >/dev/null 2>&1; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      echo "PostgreSQL did not become ready within ${WAIT_SECONDS}s" >&2
+      docker logs "$CONTAINER" >&2 || true
+      exit 1
+    fi
+    sleep 2
+  done
+}
+
 ensure_ruby_extension() {
   if ruby -Ilib -e 'require "multi_compress"; require "multi_compress/database"' >/dev/null 2>&1; then
     return
@@ -252,15 +264,7 @@ docker run --platform "$PLATFORM" -d --name "$CONTAINER" \
   -e POSTGRES_HOST_AUTH_METHOD=trust "$IMAGE" >/dev/null
 
 echo "waiting for PostgreSQL in $IMAGE..."
-deadline=$(( $(date +%s) + WAIT_SECONDS ))
-until docker exec "$CONTAINER" pg_isready -U postgres -d postgres >/dev/null 2>&1; do
-  if [ "$(date +%s)" -ge "$deadline" ]; then
-    echo "PostgreSQL did not become ready within ${WAIT_SECONDS}s" >&2
-    docker logs "$CONTAINER" >&2 || true
-    exit 1
-  fi
-  sleep 2
-done
+wait_for_postgres
 
 q() { docker exec "$CONTAINER" psql -X -U postgres -d postgres -Atq -v ON_ERROR_STOP=1 -c "$1"; }
 qfail() {
@@ -273,7 +277,21 @@ q_read_fail() {
 
 RUNTIME_PG_CONFIG=$(docker exec "$CONTAINER" sh -ceu 'command -v pg_config' | tr -d '\r\n')
 [ -n "$RUNTIME_PG_CONFIG" ] || { echo "PostgreSQL runtime does not provide pg_config" >&2; exit 2; }
+IMAGE_SERVER_VERSION="$(q 'SHOW server_version;' | awk '{print $1}')"
 BUILD_PG_CONFIG=$(install_postgres_build_tools "$RUNTIME_PG_CONFIG")
+DISK_VERSION="$(docker exec "$CONTAINER" "$RUNTIME_PG_CONFIG" --version | awk '{print $2}')"
+SERVER_VERSION="$(q 'SHOW server_version;' | awk '{print $1}')"
+if [ "$SERVER_VERSION" != "$DISK_VERSION" ]; then
+  echo "restarting PostgreSQL after package update ($SERVER_VERSION -> $DISK_VERSION)..."
+  docker restart "$CONTAINER" >/dev/null
+  wait_for_postgres
+  SERVER_VERSION="$(q 'SHOW server_version;' | awk '{print $1}')"
+  if [ "$SERVER_VERSION" != "$DISK_VERSION" ]; then
+    echo "PostgreSQL server $SERVER_VERSION does not match installed files $DISK_VERSION" >&2
+    exit 1
+  fi
+fi
+echo "PostgreSQL e2e server: $SERVER_VERSION (pinned image started at $IMAGE_SERVER_VERSION)"
 install_bundle_on_db_host "$BUNDLE_NAME" "$BUILD_PG_CONFIG" "$RUNTIME_PG_CONFIG"
 
 q "CREATE ROLE app_migrations LOGIN;
@@ -349,7 +367,7 @@ check_err() {
 
 check "UTF8 database" "$(q 'SHOW server_encoding;' | tr -d '\r\n')" "UTF8"
 check "deployment bundle version() smoke" "$(q 'SELECT strpos(multi_compress.multi_compress_db_version(), chr(77) || chr(67) || chr(68) || chr(66) || chr(49)) > 0;' | tr -d '\r\n')" "t"
-check "PostgreSQL reader uses vendored zstd" "$(q "SELECT strpos(multi_compress.multi_compress_db_version(), 'zstd 1.5.7') > 0;" | tr -d '\r\n')" "t"
+check "PostgreSQL reader uses vendored zstd" "$(q "SELECT strpos(multi_compress.multi_compress_db_version(), 'zstd 1.6.0') > 0;" | tr -d '\r\n')" "t"
 check "decode roundtrip" "$(q 'SELECT multi_compress.multi_compress_db_decompress(payload_compressed) FROM app.events WHERE id=1;' | tr -d '\r')" "$TEXT"
 check "NULL -> NULL" "$(q 'SELECT multi_compress.multi_compress_db_decompress(payload_compressed) IS NULL FROM app.events WHERE id=2;' | tr -d '\r\n')" "t"
 check "big (>255, >input)" "$(q 'SELECT octet_length(multi_compress.multi_compress_db_decompress(payload_compressed)) FROM app.events WHERE id=3;' | tr -d '\r\n')" "300"

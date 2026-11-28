@@ -1,0 +1,6 @@
+{
+  global:
+    multi_compress_db_*;
+  local:
+    *;
+};

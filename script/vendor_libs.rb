@@ -16,9 +16,9 @@ VENDOR_DIR = File.expand_path("../ext/multi_compress/vendor", __dir__)
 
 LIBS = {
   zstd: {
-    version: "1.5.7",
-    url:     "https://github.com/facebook/zstd/archive/refs/tags/v%<version>s.tar.gz",
-    sha256:  "37d7284556b20954e56e1ca85b80226768902e2edabd3b649e9e72c0c9012ee3",
+    version: "1.6.0",
+    url:     "https://github.com/meta/zstd/archive/refs/tags/v%<version>s.tar.gz",
+    sha256:  "289bb207935e5b4f241239f9832e665fa6b9636c3f87f479e125371e13842b8e",
     strip:   "zstd-%<version>s",
     keep:    %w[lib],
     keep_files: %w[LICENSE COPYING],
@@ -111,7 +111,7 @@ def vendor_library(name, config, tmpdir)
 end
 
 def write_manifest!
-  manifest = LIBS.map { |name, config| "#{name}=#{config[:version]}" }.join("\n")
+  manifest = LIBS.map { |name, config| "#{name}=#{config[:version]}\n" }.join
   File.write(File.join(VENDOR_DIR, ".vendored"), manifest)
 end
 
