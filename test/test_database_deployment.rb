@@ -84,6 +84,7 @@ class TestDatabaseDeployment < Minitest::Test
         #{root}/bin/upgrade
         #{root}/THIRD_PARTY_NOTICES.md
         #{root}/mysql_udf/Makefile
+        #{root}/mysql_udf/multi_compress_mysql.exports
         #{root}/mysql_udf/src/multi_compress_mysql.c
         #{root}/mysql_udf/sql/install.sql
         #{root}/db_core/src/mcdb_format.c

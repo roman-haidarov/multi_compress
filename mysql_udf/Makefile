@@ -21,6 +21,13 @@ WARNFLAGS     ?= -Wall -Wextra -Werror
 CFLAGS        ?= -O2 -fPIC -std=c99 $(WARNFLAGS) -I$(ZSTD_DIR) -I$(CORE_DIR)/include
 ZSTD_CFLAGS   ?= -O2 -fPIC -std=c99 -I$(ZSTD_DIR) -I$(ZSTD_DIR)/common
 
+ZSTD_PRIVATE_DEFS  := -DZSTDLIB_VISIBLE= -DZSTDERRORLIB_VISIBLE= -DZDICTLIB_VISIBLE= -DZSTD_TRACE=0
+ZSTD_PRIVATE_FLAGS := -fvisibility=hidden $(ZSTD_PRIVATE_DEFS)
+UDF_EXPORT_MAP     := $(CURDIR)/multi_compress_mysql.exports
+ifeq ($(shell uname -s),Linux)
+UDF_LDFLAGS        := -Wl,--version-script=$(UDF_EXPORT_MAP)
+endif
+
 ZSTD_OBJ_DIR  := $(BUILD)/zstd
 ZSTD_C_SRCS   := $(wildcard $(ZSTD_DIR)/common/*.c) $(wildcard $(ZSTD_DIR)/decompress/*.c)
 ZSTD_C_OBJS   := $(patsubst $(ZSTD_DIR)/%.c,$(ZSTD_OBJ_DIR)/%.o,$(ZSTD_C_SRCS))
@@ -48,7 +55,7 @@ $(BUILD):
 
 $(ZSTD_OBJ_DIR)/%.o: $(ZSTD_DIR)/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(ZSTD_CFLAGS) -MMD -MP -c $< -o $@
+	$(CC) $(ZSTD_CFLAGS) $(ZSTD_PRIVATE_FLAGS) -MMD -MP -c $< -o $@
 
 $(ZSTD_OBJ_DIR)/%.o: $(ZSTD_DIR)/%.S
 	@mkdir -p $(dir $@)
@@ -57,17 +64,17 @@ $(ZSTD_OBJ_DIR)/%.o: $(ZSTD_DIR)/%.S
 $(ZSTD_LIB): $(ZSTD_OBJS) | $(BUILD)
 	$(AR) rcs $@ $^
 
-$(UDF_SO): src/multi_compress_mysql.c $(CORE_DIR)/src/mcdb_format.c $(CORE_DIR)/include/mcdb_format.h $(ZSTD_LIB) | $(BUILD)
+$(UDF_SO): src/multi_compress_mysql.c $(CORE_DIR)/src/mcdb_format.c $(CORE_DIR)/include/mcdb_format.h $(ZSTD_LIB) $(UDF_EXPORT_MAP) | $(BUILD)
 	@$(MYSQL_UDF_HEADER_CHECK)
-	$(CC) $(CFLAGS) $(MYSQL_UDF_CPPFLAGS) -shared \
+	$(CC) $(CFLAGS) $(ZSTD_PRIVATE_DEFS) $(MYSQL_UDF_CPPFLAGS) -shared \
 	  src/multi_compress_mysql.c $(CORE_DIR)/src/mcdb_format.c $(ZSTD_LIB) \
-	  -o $@
+	  $(UDF_LDFLAGS) -o $@
 	@echo "built $@"
 
 udf: $(UDF_SO)
 
 $(CLI): $(CORE_DIR)/src/mcdb_format.c $(CORE_DIR)/include/mcdb_format.h test/mcdb_cli.c $(ZSTD_LIB) | $(BUILD)
-	$(CC) $(CFLAGS) $(CORE_DIR)/src/mcdb_format.c test/mcdb_cli.c $(ZSTD_LIB) -o $@
+	$(CC) $(CFLAGS) $(ZSTD_PRIVATE_DEFS) $(CORE_DIR)/src/mcdb_format.c test/mcdb_cli.c $(ZSTD_LIB) -o $@
 
 fixtures:
 	RUBYLIB=../lib ruby $(FIXTURES)/generate.rb

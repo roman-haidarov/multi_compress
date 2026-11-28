@@ -1,0 +1,4 @@
+{
+  global: Init_multi_compress;
+  local: *;
+};

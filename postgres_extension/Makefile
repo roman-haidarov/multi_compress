@@ -18,6 +18,7 @@ SHLIB_LINK  += -Wl,--version-script=$(EXPORT_MAP) $(ZSTD_LIB)
 EXTRA_CLEAN += $(BUILD)
 
 ZSTD_CFLAGS  ?= -O2 -fPIC -std=c99 -I$(ZSTD_DIR) -I$(ZSTD_DIR)/common
+ZSTD_PRIVATE_FLAGS := -fvisibility=hidden -DZSTDLIB_VISIBLE= -DZSTDERRORLIB_VISIBLE= -DZDICTLIB_VISIBLE= -DZSTD_TRACE=0
 ZSTD_OBJ_DIR := $(BUILD)/zstd
 ZSTD_C_SRCS  := $(wildcard $(ZSTD_DIR)/common/*.c) $(wildcard $(ZSTD_DIR)/decompress/*.c)
 ZSTD_C_OBJS  := $(patsubst $(ZSTD_DIR)/%.c,$(ZSTD_OBJ_DIR)/%.o,$(ZSTD_C_SRCS))
@@ -47,7 +48,7 @@ $(BUILD):
 
 $(ZSTD_OBJ_DIR)/%.o: $(ZSTD_DIR)/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(ZSTD_CFLAGS) -MMD -MP -c $< -o $@
+	$(CC) $(ZSTD_CFLAGS) $(ZSTD_PRIVATE_FLAGS) -MMD -MP -c $< -o $@
 
 $(ZSTD_OBJ_DIR)/%.o: $(ZSTD_DIR)/%.S
 	@mkdir -p $(dir $@)

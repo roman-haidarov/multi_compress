@@ -25,6 +25,8 @@ Gem::Specification.new do |spec|
     "exe/*",
     "docs/**/*.md",
     "ext/**/*.{c,h,rb}",
+    "ext/multi_compress/exports.darwin",
+    "ext/multi_compress/exports.map",
     "ext/multi_compress/vendor/**/*",
     "ext/multi_compress/vendor/.vendored",
     "db_core/**/*.{c,h}",
