@@ -7,7 +7,7 @@
 Modern compression technology: **zstd**, **lz4**, **brotli** — unified compression platform with native C performance, **fiber-friendly** for modern async Ruby stacks.
 
 Bundled library versions in the current release:
-- **zstd 1.5.7**
+- **zstd 1.6.0**
 - **lz4 1.10.0**
 - **brotli 1.2.1**
 

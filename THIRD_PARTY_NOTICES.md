@@ -6,7 +6,7 @@ MultiCompress vendors C sources from upstream compression libraries so the gem c
 
 | Library | Vendored version | Vendored source scope | Upstream license used by MultiCompress |
 |---|---:|---|---|
-| Zstandard (`zstd`) | 1.5.7 | `lib/` | BSD side of upstream BSD OR GPLv2 licensing |
+| Zstandard (`zstd`) | 1.6.0 | `lib/` | BSD side of upstream BSD OR GPLv2 licensing |
 | LZ4 | 1.10.0 | `lib/` | BSD 2-Clause |
 | Brotli | 1.2.1 | `c/common`, `c/enc`, `c/dec`, `c/include` | MIT |
 
@@ -19,6 +19,6 @@ MultiCompress vendors C sources from upstream compression libraries so the gem c
 
 ## Upstream projects
 
-- Zstandard: https://github.com/facebook/zstd
+- Zstandard: https://github.com/meta/zstd
 - LZ4: https://github.com/lz4/lz4
 - Brotli: https://github.com/google/brotli
