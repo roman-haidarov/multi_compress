@@ -5,6 +5,17 @@ module MultiCompress
     module ReadOperations
       private
 
+      def raise_if_failed!
+        raise @error if @error
+      end
+
+      def capture_inflater
+        yield
+      rescue MultiCompress::DataError => e
+        @error = e
+        raise
+      end
+
       def read_all
         return nil if @eof && buffer_empty?
 
@@ -19,12 +30,13 @@ module MultiCompress
           chunk = read_compressed_chunk
           break unless chunk && !chunk.empty?
 
-          decompressed = @inflater.write(chunk)
+          decompressed = capture_inflater { @inflater.write(chunk) }
           result << decompressed if decompressed
         end
 
-        final = @inflater.finish
+        final = capture_inflater { @inflater.finish }
         result << final if final && !final.empty?
+        @eof = true
       end
 
       def read_exactly(length)
@@ -47,12 +59,12 @@ module MultiCompress
         until yield || @eof
           chunk = read_compressed_chunk
           if chunk.nil? || chunk.empty?
-            @eof = true
-            final = @inflater.finish
+            final = capture_inflater { @inflater.finish }
             buffer_append(final) if final && !final.empty?
+            @eof = true
             break
           end
-          decompressed = @inflater.write(chunk)
+          decompressed = capture_inflater { @inflater.write(chunk) }
           buffer_append(decompressed) if decompressed
         end
       end

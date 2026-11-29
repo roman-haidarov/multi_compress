@@ -1,5 +1,5 @@
 # frozen_string_literal: true
 
 module MultiCompress
-  VERSION = "0.7.0"
+  VERSION = "0.7.1"
 end

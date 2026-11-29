@@ -42,10 +42,16 @@ module MultiCompress
     def close
       return if @closed
 
-      flush_compressed(@deflater.finish)
-      @deflater.close
-      @io.close if @owned_io && @io.respond_to?(:close)
-      @closed = true
+      begin
+        flush_compressed(@deflater.finish)
+      rescue StreamError => e
+        release_resources unless e.message.include?("already in progress")
+        raise
+      rescue Exception
+        release_resources
+        raise
+      end
+      release_resources
       nil
     end
 
@@ -76,6 +82,17 @@ module MultiCompress
 
     def ensure_open!
       raise StreamError, "writer is closed" if @closed
+    end
+
+    def release_resources
+      return if @closed
+
+      begin
+        @deflater.close
+      ensure
+        @io.close if @owned_io && @io.respond_to?(:close)
+        @closed = true
+      end
     end
 
     def flush_compressed(compressed)

@@ -524,4 +524,30 @@ class TestConcurrentOperations < Minitest::Test
       assert scenario_counts[scenario] > 0, "Scenario #{scenario} should be tested"
     end
   end
+
+  def test_unknown_size_zstd_with_a_small_input_releases_the_gvl
+    raw = "\0".b * (64 * 1024 * 1024)
+    deflater = MultiCompress::Deflater.new(algo: :zstd)
+    compressed = deflater.write(raw) + deflater.finish
+    deflater.close
+    assert_operator compressed.bytesize, :<, 64 * 1024
+
+    ticks = 0
+    stop = false
+    ticker = Thread.new do
+      until stop
+        ticks += 1
+        Thread.pass
+      end
+    end
+    sleep 0.02
+    before = ticks
+    out = MultiCompress.decompress(compressed, algo: :zstd, max_ratio: nil)
+    during = ticks - before
+    stop = true
+    ticker.join
+
+    assert_equal raw.bytesize, out.bytesize
+    assert_operator during, :>, 0, "another thread never ran during the decode"
+  end
 end

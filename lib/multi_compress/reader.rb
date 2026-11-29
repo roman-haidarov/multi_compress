@@ -30,25 +30,33 @@ module MultiCompress
       @buffer      = +"".b
       @buffer_pos  = 0
       @eof         = false
+      @error       = nil
+      @op_lock     = Thread::Mutex.new
     end
 
     def read(length = nil)
-      ensure_open!
-      return read_all if length.nil?
+      exclusively do
+        ensure_open!
+        raise_if_failed!
+        next read_all if length.nil?
 
-      read_exactly(length)
+        read_exactly(length)
+      end
     end
 
     def gets(separator = "\n")
-      ensure_open!
-      return nil if @eof && buffer_empty?
+      exclusively do
+        ensure_open!
+        raise_if_failed!
+        next nil if @eof && buffer_empty?
 
-      fill_buffer_until { buffer_includes?(separator) }
+        fill_buffer_until { buffer_includes?(separator) }
 
-      return extract_line(separator) if buffer_includes?(separator)
-      return consume_buffer unless buffer_empty?
+        next extract_line(separator) if buffer_includes?(separator)
+        next consume_buffer unless buffer_empty?
 
-      nil
+        nil
+      end
     end
 
     def close
@@ -89,6 +97,16 @@ module MultiCompress
     end
 
     private
+
+    def exclusively
+      raise StreamError, "reader operation already in progress" unless @op_lock.try_lock
+
+      begin
+        yield
+      ensure
+        @op_lock.unlock
+      end
+    end
 
     def ensure_open!
       raise StreamError, "reader is closed" if @closed

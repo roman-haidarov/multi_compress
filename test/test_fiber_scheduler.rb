@@ -149,4 +149,35 @@ class TestAsyncFiberScheduler < Minitest::Test
       assert result[:comp_size] < result[:orig_size]
     end
   end
+
+  def test_unknown_size_zstd_decompress_allows_scheduler_progress
+    raw = Random.new(7).bytes(32 * 1024 * 1024)
+    deflater = MultiCompress::Deflater.new(algo: :zstd)
+    compressed = deflater.write(raw) + deflater.finish
+    deflater.close
+    out = nil
+    before_count = nil
+    after_count = nil
+    duration = nil
+
+    Async do |task|
+      get_count, stop = start_ticker(task)
+      Async::Task.current.sleep(0.05)
+
+      before_count = get_count.call
+      t0 = Time.now
+      out = MultiCompress.decompress(compressed, algo: :zstd)
+      duration = Time.now - t0
+      after_count = get_count.call
+      stop.call
+    end
+
+    assert_equal raw, out
+    progress = after_count - before_count
+    duration_ms = (duration * 1000).round(2)
+    assert progress >= MIN_PROGRESS,
+      "scheduler made no progress during unknown-size zstd decompress " \
+      "(duration: #{duration_ms}ms, ticker progress: #{progress}, " \
+      "before: #{before_count}, after: #{after_count})"
+  end
 end
