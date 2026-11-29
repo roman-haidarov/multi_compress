@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "mkmf"
+require "shellwords"
+require "pathname"
 
 USE_SYSTEM = arg_config("--use-system-libraries") ||
              ENV["COMPRESS_USE_SYSTEM_LIBRARIES"]
@@ -53,6 +55,15 @@ def find_compress_c_dir
 
   candidates.find { |path| File.exist?(File.join(path, "multi_compress.c")) }
             &.then { |path| File.expand_path(path) } || __dir__
+end
+
+def build_relative_path(path)
+  target = Pathname.new(File.expand_path(path))
+  base = Pathname.new(File.expand_path(Dir.pwd))
+  relative = target.relative_path_from(base).to_s
+  relative.empty? ? "." : relative
+rescue ArgumentError
+  File.expand_path(path)
 end
 
 def zstd_asm_supported?
@@ -124,7 +135,7 @@ def configure_vendored_libraries(vendor_dir)
   asm_srcs = all_vendor_srcs.select { |s| s.end_with?(".S") }
 
   $srcs  = ["multi_compress.c"] + c_srcs.map { |s| File.basename(s) }
-  $VPATH = [compress_c_dir] + vpath_dirs
+  $VPATH = ([compress_c_dir] + vpath_dirs).map { |d| build_relative_path(d) }
 
   $multi_compress_asm_srcs = asm_srcs
 
@@ -148,10 +159,6 @@ def collect_vendor_sources(zstd_dir, lz4_dir, brotli_dir)
 
   brotli_srcs = BROTLI_SUBDIRS.flat_map { |d| Dir[File.join(brotli_dir, d, "*.c")] }
 
-  # Brotli 1.2.0 has both c/enc/static_init.c and c/dec/static_init.c.
-  # mkmf builds object files by basename, so compiling both as static_init.c
-  # makes one object shadow the other. Use unique wrapper translation units
-  # instead; otherwise the decoder static init can be skipped and crash at runtime.
   brotli_static_init_paths = BROTLI_STATIC_INIT_SOURCES.map do |relative_path|
     File.join(brotli_dir, relative_path)
   end
@@ -170,7 +177,7 @@ def add_include_dirs(zstd_dir, lz4_dir, brotli_dir)
     File.join(zstd_dir, "lib", "common"),
     File.join(lz4_dir, "lib"),
     File.join(brotli_dir, "c", "include"),
-  ].each { |d| $CPPFLAGS += " -I#{d}" }
+  ].each { |d| $CPPFLAGS += " -I#{Shellwords.escape(build_relative_path(d))}" }
 end
 
 def build_vpath_dirs(zstd_dir, lz4_dir, brotli_dir)
@@ -191,11 +198,15 @@ def deduplicate_sources!(sources)
   end
 end
 
+def makefile_escape_path(path)
+  build_relative_path(path).gsub("$", "$$").gsub("#", "\\#")
+end
+
 def patch_makefile_vpath!(vpath_dirs)
   makefile = File.read("Makefile")
   return if makefile.include?("# vendored vpath")
 
-  vpath_lines = vpath_dirs.map { |d| "vpath %.c #{d}" }.join("\n")
+  vpath_lines = vpath_dirs.map { |d| "vpath %.c #{makefile_escape_path(d)}" }.join("\n")
 
   makefile.sub!(/^(VPATH\s*=.*)$/m) { "#{Regexp.last_match(1)}\n# vendored vpath\n#{vpath_lines}" }
   File.write("Makefile", makefile)
@@ -209,7 +220,7 @@ def patch_makefile_asm!(asm_srcs)
   return if makefile.include?("# vendored asm")
 
   asm_dirs = asm_srcs.map { |s| File.dirname(s) }.uniq
-  vpath_lines = asm_dirs.map { |d| "vpath %.S #{d}" }.join("\n")
+  vpath_lines = asm_dirs.map { |d| "vpath %.S #{makefile_escape_path(d)}" }.join("\n")
 
   asm_objs = asm_srcs.map { |s| File.basename(s, ".S") + ".o" }
   obj_append = asm_objs.join(" ")
@@ -231,8 +242,6 @@ def patch_makefile_asm!(asm_srcs)
   File.write("Makefile", makefile)
   puts "  Patched Makefile with #{asm_srcs.length} ASM source(s): #{asm_objs.join(", ")}"
 end
-
-# --- Main ---
 
 VENDOR_DIR = find_vendor_dir
 VENDORED   = !VENDOR_DIR.nil?
@@ -267,9 +276,11 @@ if vpath_dirs
   $CPPFLAGS += " -DZSTD_TRACE=0"
 
   if RUBY_PLATFORM.include?("darwin")
-    $DLDFLAGS += " -Wl,-exported_symbols_list,#{File.join(__dir__, 'exports.darwin')}"
+    exported = build_relative_path(File.join(__dir__, "exports.darwin"))
+    $DLDFLAGS += " #{Shellwords.escape("-Wl,-exported_symbols_list,#{exported}")}"
   elsif RUBY_PLATFORM.include?("linux")
-    $DLDFLAGS += " -Wl,--version-script=#{File.join(__dir__, 'exports.map')}"
+    exported = build_relative_path(File.join(__dir__, "exports.map"))
+    $DLDFLAGS += " #{Shellwords.escape("-Wl,--version-script=#{exported}")}"
   end
 end
 

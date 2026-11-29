@@ -1,5 +1,85 @@
 # Changelog
 
+## [0.7.1]
+
+### Changed
+- zstd one-shot `decompress` decodes every frame in the buffer, including
+  skippable frames before or after the payload: `compress(a) + compress(b)`
+  returns `a + b`. A truncated frame or trailing garbage raises `DataError`.
+- zstd input without a content size (Deflater output) is decoded straight into
+  the result string in steps. Steps big enough to matter run without the GVL
+  (or on a fiber worker), judged by the output room as well as the input, so a
+  small, highly compressible input no longer holds the GVL for its whole
+  output. Memory and speed match 0.7.0; small frames reuse the thread's cached
+  context.
+- lz4 block streams keep reading after an end marker, in one-shot decoding,
+  `Inflater`, `Reader` and format detection: concatenated streams return every
+  payload. A missing end marker, a truncated block or trailing bytes raise
+  `DataError`. Block headers are validated (compressed size within
+  `LZ4_compressBound`) before the payload is buffered, and a block must decode
+  to exactly its declared size.
+- lz4 frame decoding decodes every concatenated frame (and skips skippable
+  frames) instead of returning only the first one. Garbage after the last frame
+  or a truncated frame raises `DataError`.
+- `compress("", algo: :lz4)` (block format) is the 4-byte end marker. The
+  13-byte empty block written by 0.7.0 still decodes everywhere: one-shot,
+  `Inflater`, `Reader`, and inside a concatenation.
+- brotli `decompress` and `Inflater#write` raise `DataError` for bytes after the
+  end of the stream (brotli has no concatenation). A truncated brotli stream
+  raises `DataError` with an explicit message.
+- `Reader` remembers a stream data error: `read`, `gets`, `readline` and
+  `each_line` raise the same `DataError` again. Other errors are not remembered.
+  `eof?` is true after a `read` that reaches the end of the stream.
+- `Reader#read` and `#gets` are try-locked: a second fiber or thread that calls
+  them while a call is in progress gets `StreamError` before it reads from the
+  IO, so it can no longer take a chunk of the owner's stream.
+- A `Deflater`/`Inflater` whose `write`, `flush`, `finish` or `reset` raised
+  (a `DataError` mid-stream, a memory error, an interrupt such as `Fiber#raise`
+  or `task.stop` while a fiber worker ran) is marked unusable: further `write`,
+  `flush` and `finish` raise `StreamError` until a successful `reset` (or
+  `close`). Before, the next call was accepted although the codec had already
+  consumed input whose output was lost, which silently corrupted the stream.
+  A `StreamError` precondition (closed, finished, concurrent call) or a
+  conversion error from `to_str` does not mark the stream.
+- `reset` reopens a closed `Deflater`/`Inflater`.
+
+### Fixed
+- Input strings are pinned for the whole `compress`, `decompress`,
+  `Deflater#write` and `Inflater#write` call, including work done without the
+  GVL or on a fiber worker. Frozen strings need no lock, so any number of
+  threads and fibers can read one string at once. A mutable string is
+  temporarily locked (a concurrent mutation raises in the mutator); if it is
+  already locked by another call, the codec reads a frozen snapshot of the same
+  buffer instead of failing.
+- A fiber waiting for a fiber worker no longer unwinds while the worker still
+  runs when it is interrupted twice (`Fiber#raise`, `task.stop` plus a timeout).
+  Before, the worker could read or write freed memory and crash the process.
+  The second interrupt is delivered once the worker has finished.
+- `Inflater` accepts output that lands exactly on `max_output_size` when the
+  rest of the stream arrives in a later `write`, for brotli and lz4 (zstd
+  already did).
+- `BrotliDecoderAttachDictionary` failures raise `DataError` from one-shot
+  decompress, `Inflater.new` and `Inflater#reset`. `reset` builds the new
+  brotli encoder or decoder (with its dictionary) before dropping the old one,
+  so a failure never leaves a NULL context that the next call would use.
+- `Deflater` with a brotli dictionary no longer reads freed memory: the brotli
+  encoder keeps a pointer to the prepared dictionary, which was destroyed right
+  after attaching it. Writes could crash the process (present since before
+  0.7.1). The prepared dictionary now lives as long as the deflater.
+- `close` followed by `reset` and `write` no longer crashes (zstd, brotli):
+  `reset` used to clear the closed flag without recreating the freed context.
+- `Writer#close` releases the deflater and an owned IO when `finish` cannot
+  complete, then raises that error. A later `close` does nothing. A `close`
+  that overlaps an operation already in progress leaves the writer open.
+- The gem builds from a path that contains spaces: paths written into the
+  Makefile are relative to the build directory.
+
+### Internal
+- Overlapping `Deflater`/`Inflater` operations are rejected with an atomic
+  try-lock; the dictionary CDict/DDict caches publish with compare-and-swap.
+- The thread-cached zstd decompression context is leased with a try-lock; a
+  caller that finds it busy gets a private context.
+
 ## [0.7.0]
 
 ### Changed

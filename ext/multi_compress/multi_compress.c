@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 #include <zdict.h>
 
@@ -84,9 +85,32 @@ static struct {
     ID algo, algorithm, level, dictionary, size, format, block, frame;
     ID max_output_size, max_ratio;
     ID fastest, default_, best;
-    ID yield_, join;
+    ID yield_, join, alive_p;
     ID ivar_dictionary;
 } id_cache;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define MC_TRY_ACQUIRE(flag)                                                       \
+    __extension__({                                                                \
+        int mc_expected_ = 0;                                                      \
+        __atomic_compare_exchange_n((flag), &mc_expected_, 1, 0, __ATOMIC_ACQUIRE, \
+                                    __ATOMIC_RELAXED);                             \
+    })
+#define MC_RELEASE_FLAG(flag) __atomic_store_n((flag), 0, __ATOMIC_RELEASE)
+#define MC_SET_FLAG(flag)     __atomic_store_n((flag), 1, __ATOMIC_RELEASE)
+#define MC_LOAD_FLAG(flag)    __atomic_load_n((flag), __ATOMIC_ACQUIRE)
+#else
+static inline int mc_try_acquire_gvl(int *flag) {
+    if (*flag)
+        return 0;
+    *flag = 1;
+    return 1;
+}
+#define MC_TRY_ACQUIRE(flag)  mc_try_acquire_gvl(flag)
+#define MC_RELEASE_FLAG(flag) (*(flag) = 0)
+#define MC_SET_FLAG(flag)     (*(volatile int *)(flag) = 1)
+#define MC_LOAD_FLAG(flag)    (*(volatile int *)(flag))
+#endif
 
 static struct {
     VALUE zstd, lz4, brotli;
@@ -108,9 +132,23 @@ static void zstd_tls_free_cctx(void *ptr) {
         ZSTD_freeCCtx((ZSTD_CCtx *)ptr);
 }
 
+typedef struct {
+    ZSTD_DCtx *dctx;
+    int busy;
+} zstd_tls_dslot_t;
+
+typedef struct {
+    ZSTD_DCtx *dctx;
+    zstd_tls_dslot_t *slot;
+} zstd_dctx_lease_t;
+
 static void zstd_tls_free_dctx(void *ptr) {
-    if (ptr)
-        ZSTD_freeDCtx((ZSTD_DCtx *)ptr);
+    zstd_tls_dslot_t *slot = (zstd_tls_dslot_t *)ptr;
+    if (!slot)
+        return;
+    if (slot->dctx)
+        ZSTD_freeDCtx(slot->dctx);
+    free(slot);
 }
 
 static void zstd_tls_init(void) {
@@ -139,23 +177,49 @@ static ZSTD_CCtx *zstd_tls_get_cctx(void) {
     return cctx;
 }
 
-static ZSTD_DCtx *zstd_tls_get_dctx(void) {
+static zstd_tls_dslot_t *zstd_tls_get_dslot(void) {
     pthread_once(&zstd_tls_once, zstd_tls_init);
 
-    ZSTD_DCtx *dctx = (ZSTD_DCtx *)pthread_getspecific(zstd_dctx_key);
-    if (dctx)
-        return dctx;
+    zstd_tls_dslot_t *slot = (zstd_tls_dslot_t *)pthread_getspecific(zstd_dctx_key);
+    if (slot)
+        return slot;
 
-    dctx = ZSTD_createDCtx();
-    if (!dctx)
+    slot = (zstd_tls_dslot_t *)calloc(1, sizeof(*slot));
+    if (!slot)
         return NULL;
-
-    if (pthread_setspecific(zstd_dctx_key, dctx) != 0) {
-        ZSTD_freeDCtx(dctx);
+    slot->dctx = ZSTD_createDCtx();
+    if (!slot->dctx || pthread_setspecific(zstd_dctx_key, slot) != 0) {
+        if (slot->dctx)
+            ZSTD_freeDCtx(slot->dctx);
+        free(slot);
         return NULL;
     }
+    return slot;
+}
 
-    return dctx;
+static zstd_dctx_lease_t zstd_dctx_lease(void) {
+    zstd_dctx_lease_t lease = {NULL, NULL};
+    zstd_tls_dslot_t *slot = zstd_tls_get_dslot();
+    if (slot && MC_TRY_ACQUIRE(&slot->busy)) {
+        lease.dctx = slot->dctx;
+        lease.slot = slot;
+        return lease;
+    }
+    lease.dctx = ZSTD_createDCtx();
+    return lease;
+}
+
+static void zstd_dctx_release(zstd_dctx_lease_t *lease) {
+    if (!lease->dctx)
+        return;
+    if (lease->slot) {
+        ZSTD_DCtx_reset(lease->dctx, ZSTD_reset_session_and_parameters);
+        MC_RELEASE_FLAG(&lease->slot->busy);
+    } else {
+        ZSTD_freeDCtx(lease->dctx);
+    }
+    lease->dctx = NULL;
+    lease->slot = NULL;
 }
 
 static size_t zstd_compress_cached(char *dst, size_t dst_cap, const char *src, size_t src_len,
@@ -178,13 +242,15 @@ static size_t zstd_decompress_cached(void *dst, size_t dst_cap, const void *src,
                                      ZSTD_DDict *ddict, int *ctx_error) {
     *ctx_error = 0;
 
-    ZSTD_DCtx *dctx = zstd_tls_get_dctx();
-    if (!dctx) {
+    zstd_dctx_lease_t lease = zstd_dctx_lease();
+    if (!lease.dctx) {
         *ctx_error = 1;
         return 0;
     }
 
-    return ZSTD_decompress_usingDDict(dctx, dst, dst_cap, src, src_len, ddict);
+    size_t result = ZSTD_decompress_usingDDict(lease.dctx, dst, dst_cap, src, src_len, ddict);
+    zstd_dctx_release(&lease);
+    return result;
 }
 
 _Static_assert(ALGO_BROTLI == MC_NUM_ALGOS - 1,
@@ -212,6 +278,7 @@ static void init_id_cache(void) {
     id_cache.best = rb_intern("best");
     id_cache.yield_ = rb_intern("yield");
     id_cache.join = rb_intern("join");
+    id_cache.alive_p = rb_intern("alive?");
     id_cache.ivar_dictionary = rb_intern("@dictionary");
 
     sym_cache.zstd = ID2SYM(id_cache.zstd);
@@ -474,6 +541,14 @@ static int resolve_level(compress_algo_t algo, VALUE level_val) {
     return level;
 }
 
+enum { LZ4_LEGACY_EMPTY_TAIL_LEN = 9 };
+static const uint8_t LZ4_LEGACY_EMPTY_TAIL[LZ4_LEGACY_EMPTY_TAIL_LEN] = {1, 0, 0, 0, 0, 0, 0, 0, 0};
+
+static inline int lz4_is_legacy_empty_tail(const uint8_t *p, size_t avail) {
+    return avail >= LZ4_LEGACY_EMPTY_TAIL_LEN &&
+           memcmp(p, LZ4_LEGACY_EMPTY_TAIL, LZ4_LEGACY_EMPTY_TAIL_LEN) == 0;
+}
+
 static compress_algo_t detect_algo(const uint8_t *data, size_t len) {
     enum { ZSTD_MAGIC_LEN = 4 };
     static const uint8_t ZSTD_MAGIC[ZSTD_MAGIC_LEN] = {0x28, 0xB5, 0x2F, 0xFD};
@@ -490,13 +565,19 @@ static compress_algo_t detect_algo(const uint8_t *data, size_t len) {
     if (len >= 12) {
         size_t pos = 0;
         int saw_block = 0;
+        int saw_end = 0;
         while (pos + 4 <= len) {
             uint32_t orig = read_le_u32(data + pos);
             if (orig == 0) {
-                if (saw_block && pos + 4 == len)
-                    return ALGO_LZ4;
-                break;
+                saw_end = 1;
+                pos += 4;
+                continue;
             }
+            if (saw_end && lz4_is_legacy_empty_tail(data + pos, len - pos)) {
+                pos += LZ4_LEGACY_EMPTY_TAIL_LEN;
+                continue;
+            }
+            saw_end = 0;
             if (pos + 8 > len)
                 break;
             uint32_t comp = read_le_u32(data + pos + 4);
@@ -509,6 +590,8 @@ static compress_algo_t detect_algo(const uint8_t *data, size_t len) {
             saw_block = 1;
             pos += 8 + (size_t)comp;
         }
+        if (saw_block && saw_end && pos == len)
+            return ALGO_LZ4;
     }
 
     rb_raise(eDataError, "cannot detect compression format (no magic bytes found). "
@@ -660,6 +743,7 @@ typedef struct {
     void *arg;
     size_t arg_size;
     VALUE thread;
+    int done;
 } fiber_worker_ctx_t;
 
 typedef enum {
@@ -730,6 +814,7 @@ static VALUE fiber_worker_new(void *(*func)(void *), const void *arg, size_t arg
 static void *fiber_worker_nogvl(void *arg) {
     fiber_worker_ctx_t *c = (fiber_worker_ctx_t *)arg;
     c->func(c->arg);
+    MC_SET_FLAG(&c->done);
     return NULL;
 }
 
@@ -747,11 +832,36 @@ static VALUE fiber_worker_wait(VALUE worker) {
     return Qnil;
 }
 
+static VALUE join_thread_protected(VALUE thread) {
+    join_thread(thread);
+    return Qnil;
+}
+
+static VALUE thread_alive_protected(VALUE thread) {
+    return rb_funcall(thread, id_cache.alive_p, 0);
+}
+
 static VALUE fiber_worker_join_ensure(VALUE worker) {
     fiber_worker_ctx_t *c;
+    int pending = 0;
     TypedData_Get_Struct(worker, fiber_worker_ctx_t, &fiber_worker_type, c);
-    if (!NIL_P(c->thread))
-        join_thread(c->thread);
+    if (NIL_P(c->thread))
+        return Qnil;
+
+    while (!MC_LOAD_FLAG(&c->done)) {
+        int state = 0;
+        rb_protect(join_thread_protected, c->thread, &state);
+        if (!state)
+            break;
+        pending = state;
+        VALUE alive = rb_protect(thread_alive_protected, c->thread, &state);
+        if (state)
+            pending = state;
+        else if (!RTEST(alive))
+            break;
+    }
+    if (pending)
+        rb_jump_tag(pending);
     return Qnil;
 }
 
@@ -783,6 +893,67 @@ static inline void run_with_exec_mode(work_exec_mode_t mode, void *(*func)(void 
 
 #define RUN_VIA_FIBER_WORKER(func, arg)     run_via_fiber_worker((func), &(arg), sizeof(arg))
 #define RUN_WITH_EXEC_MODE(mode, func, arg) run_with_exec_mode((mode), (func), &(arg), sizeof(arg))
+
+static VALUE mc_locktmp_body(VALUE str) {
+    return rb_str_locktmp(str);
+}
+
+static VALUE mc_unlock_string(VALUE str) {
+    rb_str_unlocktmp(str);
+    return Qnil;
+}
+
+static VALUE mc_pin_input(VALUE str, int *locked) {
+    int state = 0;
+    *locked = 0;
+    if (OBJ_FROZEN(str))
+        return str;
+    rb_protect(mc_locktmp_body, str, &state);
+    if (!state) {
+        *locked = 1;
+        return str;
+    }
+    rb_set_errinfo(Qnil);
+    return rb_str_new_frozen(str);
+}
+
+typedef struct {
+    VALUE self;
+    VALUE data;
+    VALUE opts;
+    VALUE (*pair)(VALUE, VALUE);
+    VALUE (*triple)(VALUE, VALUE, VALUE);
+} mc_pinned_call_t;
+
+static VALUE mc_pinned_call_body(VALUE opaque) {
+    mc_pinned_call_t *call = (mc_pinned_call_t *)(uintptr_t)opaque;
+    return call->pair ? call->pair(call->self, call->data)
+                      : call->triple(call->self, call->data, call->opts);
+}
+
+static VALUE mc_run_pinned(mc_pinned_call_t *call) {
+    int locked;
+    VALUE pinned = mc_pin_input(call->data, &locked);
+    VALUE result;
+    call->data = pinned;
+    if (locked)
+        result = rb_ensure(mc_pinned_call_body, (VALUE)(uintptr_t)call, mc_unlock_string, pinned);
+    else
+        result = mc_pinned_call_body((VALUE)(uintptr_t)call);
+    RB_GC_GUARD(pinned);
+    return result;
+}
+
+static VALUE mc_with_pinned_pair(VALUE self, VALUE str, VALUE (*func)(VALUE, VALUE)) {
+    mc_pinned_call_t call = {self, str, Qnil, func, NULL};
+    return mc_run_pinned(&call);
+}
+
+static VALUE mc_with_pinned_data(VALUE self, VALUE data, VALUE opts,
+                                 VALUE (*func)(VALUE, VALUE, VALUE)) {
+    mc_pinned_call_t call = {self, data, opts, NULL, func};
+    return mc_run_pinned(&call);
+}
 
 static inline size_t fiber_maybe_yield(size_t bytes_since_yield, size_t just_processed,
                                        size_t yield_chunk, int *did_yield) {
@@ -875,14 +1046,23 @@ static ZSTD_CDict *dict_get_cdict(dictionary_t *dict, int level) {
         rb_raise(eLevelError, "zstd level must be %d..%d, got %d", DICT_ZSTD_MIN_LEVEL,
                  DICT_ZSTD_MAX_LEVEL, level);
 
-    ZSTD_CDict *existing;
 #if MC_HAS_ATOMIC_PTR
-    existing = MC_ATOMIC_LOAD_PTR(&dict->cdict_cache[level]);
+    ZSTD_CDict *existing = MC_ATOMIC_LOAD_PTR(&dict->cdict_cache[level]);
+    if (existing)
+        return existing;
+    ZSTD_CDict *cdict = ZSTD_createCDict(dict->data, dict->size, level);
+    if (!cdict)
+        return NULL;
+    if (__atomic_compare_exchange_n(&dict->cdict_cache[level], &existing, cdict, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return cdict;
+    ZSTD_freeCDict(cdict);
+    return existing;
 #else
+    ZSTD_CDict *existing;
     pthread_mutex_lock(&dict->cache_mutex);
     existing = dict->cdict_cache[level];
     pthread_mutex_unlock(&dict->cache_mutex);
-#endif
     if (existing)
         return existing;
 
@@ -893,29 +1073,34 @@ static ZSTD_CDict *dict_get_cdict(dictionary_t *dict, int level) {
     pthread_mutex_lock(&dict->cache_mutex);
     existing = dict->cdict_cache[level];
     if (!existing) {
-#if MC_HAS_ATOMIC_PTR
-        MC_ATOMIC_STORE_PTR(&dict->cdict_cache[level], cdict);
-#else
         dict->cdict_cache[level] = cdict;
-#endif
         pthread_mutex_unlock(&dict->cache_mutex);
         return cdict;
     }
-
     pthread_mutex_unlock(&dict->cache_mutex);
     ZSTD_freeCDict(cdict);
     return existing;
+#endif
 }
 
 static ZSTD_DDict *dict_get_ddict(dictionary_t *dict) {
-    ZSTD_DDict *existing;
 #if MC_HAS_ATOMIC_PTR
-    existing = MC_ATOMIC_LOAD_PTR(&dict->ddict);
+    ZSTD_DDict *existing = MC_ATOMIC_LOAD_PTR(&dict->ddict);
+    if (existing)
+        return existing;
+    ZSTD_DDict *created = ZSTD_createDDict(dict->data, dict->size);
+    if (!created)
+        return NULL;
+    if (__atomic_compare_exchange_n(&dict->ddict, &existing, created, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE))
+        return created;
+    ZSTD_freeDDict(created);
+    return existing;
 #else
+    ZSTD_DDict *existing;
     pthread_mutex_lock(&dict->cache_mutex);
     existing = dict->ddict;
     pthread_mutex_unlock(&dict->cache_mutex);
-#endif
     if (existing)
         return existing;
 
@@ -926,18 +1111,14 @@ static ZSTD_DDict *dict_get_ddict(dictionary_t *dict) {
     pthread_mutex_lock(&dict->cache_mutex);
     existing = dict->ddict;
     if (!existing) {
-#if MC_HAS_ATOMIC_PTR
-        MC_ATOMIC_STORE_PTR(&dict->ddict, created);
-#else
         dict->ddict = created;
-#endif
         pthread_mutex_unlock(&dict->cache_mutex);
         return created;
     }
-
     pthread_mutex_unlock(&dict->cache_mutex);
     ZSTD_freeDDict(created);
     return existing;
+#endif
 }
 
 typedef struct {
@@ -983,6 +1164,28 @@ typedef struct {
     char err_msg[64];
 } lz4_decompress_all_args_t;
 
+static void lz4_set_decode_error(lz4_decompress_all_args_t *a, const char *msg) {
+    size_t len = strlen(msg);
+    if (len >= sizeof(a->err_msg))
+        len = sizeof(a->err_msg) - 1;
+    memcpy(a->err_msg, msg, len);
+    a->err_msg[len] = '\0';
+    a->error = 1;
+}
+
+static int lz4_block_header_invalid(uint32_t orig_size, uint32_t comp_size, uint32_t max_orig) {
+    int bound;
+    if (orig_size == 0)
+        return 0;
+    if (orig_size > max_orig || orig_size > (uint32_t)INT_MAX)
+        return 1;
+    bound = LZ4_compressBound((int)orig_size);
+    if (bound <= 0 || comp_size == 0 || comp_size > (uint32_t)bound ||
+        comp_size > (uint32_t)INT_MAX)
+        return 1;
+    return 0;
+}
+
 static void *lz4_decompress_all_nogvl(void *arg) {
     lz4_decompress_all_args_t *a = (lz4_decompress_all_args_t *)arg;
     const uint8_t *restrict src = a->src;
@@ -990,24 +1193,52 @@ static void *lz4_decompress_all_nogvl(void *arg) {
     char *restrict out_ptr = a->dst;
     size_t out_offset = 0;
     size_t pos = 0;
+    int saw_end = 0;
 
     while (pos + 4 <= slen) {
         uint32_t orig_size = read_le_u32(src + pos);
-        if (orig_size == 0)
-            break;
+        if (orig_size == 0) {
+            pos += 4;
+            saw_end = 1;
+            continue;
+        }
+        if (saw_end && lz4_is_legacy_empty_tail(src + pos, slen - pos)) {
+            pos += LZ4_LEGACY_EMPTY_TAIL_LEN;
+            continue;
+        }
+        saw_end = 0;
+        if (pos + 8 > slen) {
+            lz4_set_decode_error(a, "lz4: truncated block header");
+            return NULL;
+        }
         uint32_t comp_size = read_le_u32(src + pos + 4);
+        if (lz4_block_header_invalid(orig_size, comp_size, 256U * 1024 * 1024)) {
+            lz4_set_decode_error(a, "lz4: invalid block size");
+            return NULL;
+        }
+        if (pos + 8 + (size_t)comp_size > slen) {
+            lz4_set_decode_error(a, "lz4: truncated block data");
+            return NULL;
+        }
 
         int dsize = LZ4_decompress_safe((const char *)(src + pos + 8), out_ptr + out_offset,
                                         (int)comp_size, (int)orig_size);
-        if (MC_UNLIKELY(dsize < 0)) {
-            a->error = 1;
-            static const char kLz4FailMsg[] = "lz4 decompress failed";
-            memcpy(a->err_msg, kLz4FailMsg, sizeof(kLz4FailMsg));
+        if (MC_UNLIKELY(dsize < 0 || (uint32_t)dsize != orig_size)) {
+            lz4_set_decode_error(a, "lz4 decompress failed");
             return NULL;
         }
 
         out_offset += (size_t)dsize;
-        pos += 8 + comp_size;
+        pos += 8 + (size_t)comp_size;
+    }
+
+    if (pos != slen) {
+        lz4_set_decode_error(a, "lz4: trailing data");
+        return NULL;
+    }
+    if (!saw_end) {
+        lz4_set_decode_error(a, "lz4: missing end marker");
+        return NULL;
     }
 
     a->out_offset = out_offset;
@@ -1088,7 +1319,7 @@ static void *lz4frame_decompress_nogvl(void *arg) {
     size_t dst_pos = 0;
     size_t hint = 1;
 
-    while (src_pos < a->src_len && hint != 0) {
+    while (src_pos < a->src_len) {
         size_t src_size = a->src_len - src_pos;
         size_t dst_size = a->dst_cap - dst_pos;
         rc = LZ4F_decompress(dctx, dst + dst_pos, &dst_size, src + src_pos, &src_size, NULL);
@@ -1107,7 +1338,7 @@ static void *lz4frame_decompress_nogvl(void *arg) {
             return NULL;
         }
         hint = rc;
-        if (src_size == 0 && dst_size == 0 && hint != 0)
+        if (src_size == 0 && dst_size == 0)
             break;
     }
 
@@ -1268,10 +1499,8 @@ static void *zstd_fiber_compress_nogvl(void *arg) {
     return NULL;
 }
 
-static VALUE compress_compress(int argc, VALUE *argv, VALUE self) {
-    VALUE data, opts;
-    scan_one_required_keywords(argc, argv, &data, &opts);
-    StringValue(data);
+static VALUE compress_compress_body(VALUE self, VALUE data, VALUE opts) {
+    (void)self;
 
     mc_opts_t parsed_opts;
     mc_parse_opts(opts, &parsed_opts);
@@ -1389,6 +1618,11 @@ static VALUE compress_compress(int argc, VALUE *argv, VALUE self) {
         }
     }
     case ALGO_LZ4: {
+        if (slen == 0 && lz4_format != LZ4_FORMAT_FRAME) {
+            VALUE dst = rb_binary_str_new("\0\0\0\0", 4);
+            RB_GC_GUARD(data);
+            return dst;
+        }
         if (lz4_format == LZ4_FORMAT_FRAME) {
             LZ4F_preferences_t prefs;
             memset(&prefs, 0, sizeof(prefs));
@@ -1523,8 +1757,8 @@ static VALUE compress_compress(int argc, VALUE *argv, VALUE self) {
                 BrotliEncoderCompressStream(enc, BROTLI_OPERATION_FINISH, &available_in, &next_in,
                                             &available_out, &next_out, NULL);
 
-            BrotliEncoderDestroyPreparedDictionary(pd);
             BrotliEncoderDestroyInstance(enc);
+            BrotliEncoderDestroyPreparedDictionary(pd);
             if (!ok)
                 rb_raise(eError, "brotli compress with dict failed");
 
@@ -1572,6 +1806,13 @@ static VALUE compress_compress(int argc, VALUE *argv, VALUE self) {
     return Qnil;
 }
 
+static VALUE compress_compress(int argc, VALUE *argv, VALUE self) {
+    VALUE data, opts;
+    scan_one_required_keywords(argc, argv, &data, &opts);
+    StringValue(data);
+    return mc_with_pinned_data(self, data, opts, compress_compress_body);
+}
+
 static VALUE zstd_frame_dictionary_id(VALUE self, VALUE data) {
     (void)self;
     StringValue(data);
@@ -1615,79 +1856,139 @@ static VALUE zstd_single_frame_info(VALUE self, VALUE data) {
     return result;
 }
 
+enum { ZSTD_STEP_MORE = 0, ZSTD_STEP_DONE = 1, ZSTD_STEP_TRUNCATED = 2, ZSTD_STEP_ERROR = 3 };
+
 typedef struct {
     ZSTD_DCtx *dctx;
+    const uint8_t *src;
+    size_t src_len;
+    size_t in_pos;
+    uint8_t *out;
+    size_t out_cap;
+    size_t out_pos;
+    size_t zstd_code;
+    int status;
+} zstd_unknown_step_t;
+
+static void *zstd_unknown_step(void *arg) {
+    zstd_unknown_step_t *a = (zstd_unknown_step_t *)arg;
+    ZSTD_inBuffer input = {a->src, a->src_len, a->in_pos};
+    ZSTD_outBuffer output = {a->out, a->out_cap, 0};
+
+    a->status = ZSTD_STEP_MORE;
+    for (;;) {
+        size_t ret = ZSTD_decompressStream(a->dctx, &output, &input);
+        if (ZSTD_isError(ret)) {
+            a->zstd_code = ret;
+            a->status = ZSTD_STEP_ERROR;
+            break;
+        }
+        if (ret == 0 && input.pos == input.size) {
+            a->status = ZSTD_STEP_DONE;
+            break;
+        }
+        if (output.pos == output.size)
+            break;
+        if (input.pos == input.size) {
+            a->status = ZSTD_STEP_TRUNCATED;
+            break;
+        }
+    }
+    a->in_pos = input.pos;
+    a->out_pos = output.pos;
+    return NULL;
+}
+
+typedef struct {
+    zstd_dctx_lease_t lease;
     ZSTD_DDict *ddict;
-    const char *src;
+    const uint8_t *src;
     size_t src_len;
     limits_config_t limits;
-} zstd_unknown_size_args_t;
+    size_t gvl_threshold;
+} zstd_unknown_args_t;
 
-static VALUE zstd_decompress_unknown_size_body(VALUE arg) {
-    zstd_unknown_size_args_t *a = (zstd_unknown_size_args_t *)arg;
-    ZSTD_DCtx *dctx = a->dctx;
+static VALUE zstd_decompress_unknown_size_body(VALUE opaque) {
+    zstd_unknown_args_t *a = (zstd_unknown_args_t *)(uintptr_t)opaque;
     const size_t max_out = a->limits.max_output_size;
     const size_t hard_cap = max_out == SIZE_MAX ? SIZE_MAX : max_out + 1;
+    VALUE scheduler = current_fiber_scheduler();
+    zstd_unknown_step_t step;
+    size_t alloc_size;
+    size_t total = 0;
+    int first = 1;
+    VALUE dst;
 
-    size_t r = ZSTD_DCtx_reset(dctx, ZSTD_reset_session_and_parameters);
+    size_t r = ZSTD_DCtx_reset(a->lease.dctx, ZSTD_reset_session_and_parameters);
     if (ZSTD_isError(r))
         rb_raise(eError, "zstd dctx reset: %s", ZSTD_getErrorName(r));
     if (a->ddict) {
-        r = ZSTD_DCtx_refDDict(dctx, a->ddict);
+        r = ZSTD_DCtx_refDDict(a->lease.dctx, a->ddict);
         if (ZSTD_isError(r))
             rb_raise(eError, "zstd dict ref: %s", ZSTD_getErrorName(r));
     }
 
-    size_t alloc_size = (a->src_len > max_out / 8) ? max_out : a->src_len * 8;
+    alloc_size = (a->src_len > max_out / 8) ? max_out : a->src_len * 8;
     if (alloc_size < 4096)
         alloc_size = 4096;
     if (alloc_size > hard_cap)
         alloc_size = hard_cap;
+    dst = rb_binary_str_buf_reserve(alloc_size);
 
-    VALUE dst = rb_binary_str_buf_reserve(alloc_size);
-    size_t total_out = 0;
-    ZSTD_inBuffer input = {a->src, a->src_len, 0};
+    memset(&step, 0, sizeof(step));
+    step.dctx = a->lease.dctx;
+    step.src = a->src;
+    step.src_len = a->src_len;
 
     for (;;) {
-        if (total_out >= alloc_size) {
+        size_t remaining_in;
+        size_t work;
+        work_exec_mode_t mode;
+
+        if (total == alloc_size) {
+            size_t next;
             if (alloc_size >= hard_cap)
                 rb_raise(eDataError, "decompressed output exceeds limit (%zu bytes)", max_out);
-            alloc_size = alloc_size > hard_cap / 2 ? hard_cap : alloc_size * 2;
-            grow_binary_str(dst, total_out, alloc_size);
+            next = alloc_size > hard_cap / 2 ? hard_cap : alloc_size * 2;
+            grow_binary_str(dst, total, next);
+            alloc_size = next;
         }
 
-        size_t out_cap = alloc_size - total_out;
-        ZSTD_outBuffer output = {RSTRING_PTR(dst) + total_out, out_cap, 0};
-        size_t ret = ZSTD_decompressStream(dctx, &output, &input);
-        if (ZSTD_isError(ret))
-            rb_raise(eDataError, "zstd decompress: %s", ZSTD_getErrorName(ret));
-        total_out = checked_add_size(total_out, output.pos,
-                                     "decompressed output exceeds representable size");
-        enforce_output_and_ratio_limits(total_out, a->src_len, max_out,
-                                        a->limits.max_ratio_enabled, a->limits.max_ratio);
+        step.out = (uint8_t *)RSTRING_PTR(dst) + total;
+        step.out_cap = alloc_size - total;
 
-        if (ret == 0) {
-            if (input.pos == input.size)
-                break;
-            continue;
-        }
-        if (input.pos == input.size && output.pos < out_cap)
+        remaining_in = step.src_len - step.in_pos;
+        work = first ? remaining_in : (step.out_cap > remaining_in ? step.out_cap : remaining_in);
+        first = 0;
+        mode =
+            select_fiber_nogvl_or_direct_mode(scheduler, work, a->gvl_threshold, a->gvl_threshold);
+        RUN_WITH_EXEC_MODE(mode, zstd_unknown_step, step);
+
+        total =
+            checked_add_size(total, step.out_pos, "decompressed output exceeds representable size");
+        enforce_output_and_ratio_limits(total, a->src_len, max_out, a->limits.max_ratio_enabled,
+                                        a->limits.max_ratio);
+        if (step.status == ZSTD_STEP_ERROR)
+            rb_raise(eDataError, "zstd decompress: %s", ZSTD_getErrorName(step.zstd_code));
+        if (step.status == ZSTD_STEP_TRUNCATED)
             rb_raise(eDataError, "zstd decompress: truncated input (incomplete frame)");
+        if (step.status == ZSTD_STEP_DONE)
+            break;
     }
 
-    rb_binary_str_set_len(dst, total_out);
+    rb_binary_str_set_len(dst, total);
+    rb_str_resize(dst, rb_checked_string_length(total));
     return dst;
 }
 
-static VALUE zstd_tls_dctx_release(VALUE arg) {
-    ZSTD_DCtx_reset((ZSTD_DCtx *)(uintptr_t)arg, ZSTD_reset_session_and_parameters);
+static VALUE zstd_unknown_release(VALUE opaque) {
+    zstd_unknown_args_t *a = (zstd_unknown_args_t *)(uintptr_t)opaque;
+    zstd_dctx_release(&a->lease);
     return Qnil;
 }
 
-static VALUE compress_decompress(int argc, VALUE *argv, VALUE self) {
-    VALUE data, opts;
-    scan_one_required_keywords(argc, argv, &data, &opts);
-    StringValue(data);
+static VALUE compress_decompress_body(VALUE self, VALUE data, VALUE opts) {
+    (void)self;
 
     mc_opts_t parsed_opts;
     mc_parse_opts(opts, &parsed_opts);
@@ -1722,44 +2023,42 @@ static VALUE compress_decompress(int argc, VALUE *argv, VALUE self) {
 
     switch (algo) {
     case ALGO_ZSTD: {
-        unsigned long long frame_size = ZSTD_getFrameContentSize(src, slen);
-        if (frame_size == ZSTD_CONTENTSIZE_ERROR) {
+        unsigned long long content_size;
+        if (slen == 0)
             rb_raise(eDataError, "zstd: not valid compressed data");
-        }
 
-        if (frame_size != ZSTD_CONTENTSIZE_UNKNOWN) {
-            if (frame_size > limits.max_output_size) {
+        content_size = ZSTD_findDecompressedSize(src, slen);
+        if (content_size == ZSTD_CONTENTSIZE_ERROR)
+            rb_raise(eDataError, "zstd: truncated frame or trailing data");
+
+        if (content_size != ZSTD_CONTENTSIZE_UNKNOWN) {
+            size_t dsize;
+            ZSTD_DDict *ddict = NULL;
+
+            if (content_size > limits.max_output_size) {
                 rb_raise(eDataError, "decompressed output exceeds limit (%zu bytes)",
                          limits.max_output_size);
             }
-            enforce_output_and_ratio_limits((size_t)frame_size, slen, limits.max_output_size,
+            enforce_output_and_ratio_limits((size_t)content_size, slen, limits.max_output_size,
                                             limits.max_ratio_enabled, limits.max_ratio);
-        }
+            if (dict) {
+                ddict = dict_get_ddict(dict);
+                if (!ddict)
+                    rb_raise(eMemError, "zstd: failed to create ddict");
+            }
 
-        if (frame_size != ZSTD_CONTENTSIZE_UNKNOWN && frame_size <= limits.max_output_size) {
-            size_t dsize;
-
-            if (frame_size >= algo_policy(ALGO_ZSTD)->gvl_unlock_threshold) {
-                VALUE dst = rb_binary_str_buf_reserve((size_t)frame_size);
-
-                ZSTD_DDict *ddict = NULL;
-                if (dict) {
-                    ddict = dict_get_ddict(dict);
-                    if (!ddict)
-                        rb_raise(eMemError, "zstd: failed to create ddict");
-                }
-
+            if ((size_t)content_size >= algo_policy(ALGO_ZSTD)->gvl_unlock_threshold) {
+                VALUE dst = rb_binary_str_buf_reserve((size_t)content_size);
                 zstd_decompress_args_t args = {
                     .src = src,
                     .src_len = slen,
                     .dst = RSTRING_PTR(dst),
-                    .dst_cap = (size_t)frame_size,
+                    .dst_cap = (size_t)content_size,
                     .ddict = ddict,
                 };
-
                 VALUE scheduler = current_fiber_scheduler();
                 work_exec_mode_t mode = select_fiber_nogvl_or_direct_mode(
-                    scheduler, frame_size, policy->gvl_unlock_threshold,
+                    scheduler, (size_t)content_size, policy->gvl_unlock_threshold,
                     policy->gvl_unlock_threshold);
                 RUN_WITH_EXEC_MODE(mode, zstd_decompress_nogvl, args);
 
@@ -1772,58 +2071,54 @@ static VALUE compress_decompress(int argc, VALUE *argv, VALUE self) {
                 enforce_output_and_ratio_limits(dsize, slen, limits.max_output_size,
                                                 limits.max_ratio_enabled, limits.max_ratio);
                 rb_binary_str_set_len(dst, dsize);
+                rb_str_resize(dst, rb_checked_string_length(dsize));
                 RB_GC_GUARD(data);
                 RB_GC_GUARD(dict_val);
                 return dst;
-            } else {
-                VALUE dst = rb_binary_str_buf_reserve((size_t)frame_size);
+            }
 
-                ZSTD_DDict *ddict = NULL;
-                if (dict) {
-                    ddict = dict_get_ddict(dict);
-                    if (!ddict)
-                        rb_raise(eMemError, "zstd: failed to create ddict");
-                }
-
+            {
+                VALUE dst = rb_binary_str_buf_reserve((size_t)content_size);
                 int ctx_error = 0;
-                dsize = zstd_decompress_cached(RSTRING_PTR(dst), (size_t)frame_size, src, slen,
+                dsize = zstd_decompress_cached(RSTRING_PTR(dst), (size_t)content_size, src, slen,
                                                ddict, &ctx_error);
                 if (ctx_error)
                     rb_raise(eMemError, "zstd: failed to create dctx");
-
                 if (ZSTD_isError(dsize))
                     rb_raise(eDataError, "zstd decompress: %s", ZSTD_getErrorName(dsize));
                 enforce_output_and_ratio_limits(dsize, slen, limits.max_output_size,
                                                 limits.max_ratio_enabled, limits.max_ratio);
                 rb_binary_str_set_len(dst, dsize);
+                rb_str_resize(dst, rb_checked_string_length(dsize));
                 RB_GC_GUARD(data);
                 RB_GC_GUARD(dict_val);
                 return dst;
             }
         }
 
-        ZSTD_DCtx *dctx = zstd_tls_get_dctx();
-        if (!dctx)
-            rb_raise(eMemError, "zstd: failed to create dctx");
+        {
+            zstd_unknown_args_t uargs;
+            VALUE dst;
+            memset(&uargs, 0, sizeof(uargs));
+            uargs.src = src;
+            uargs.src_len = slen;
+            uargs.limits = limits;
+            uargs.gvl_threshold = policy->gvl_unlock_threshold;
+            if (dict) {
+                uargs.ddict = dict_get_ddict(dict);
+                if (!uargs.ddict)
+                    rb_raise(eMemError, "zstd: failed to create ddict");
+            }
+            uargs.lease = zstd_dctx_lease();
+            if (!uargs.lease.dctx)
+                rb_raise(eMemError, "zstd: failed to create dctx");
 
-        zstd_unknown_size_args_t uargs = {
-            .dctx = dctx,
-            .ddict = NULL,
-            .src = src,
-            .src_len = slen,
-            .limits = limits,
-        };
-        if (dict) {
-            uargs.ddict = dict_get_ddict(dict);
-            if (!uargs.ddict)
-                rb_raise(eMemError, "zstd: failed to create ddict");
+            dst = rb_ensure(zstd_decompress_unknown_size_body, (VALUE)(uintptr_t)&uargs,
+                            zstd_unknown_release, (VALUE)(uintptr_t)&uargs);
+            RB_GC_GUARD(data);
+            RB_GC_GUARD(dict_val);
+            return dst;
         }
-
-        VALUE dst = rb_ensure(zstd_decompress_unknown_size_body, (VALUE)&uargs,
-                              zstd_tls_dctx_release, (VALUE)(uintptr_t)dctx);
-        RB_GC_GUARD(data);
-        RB_GC_GUARD(dict_val);
-        return dst;
     }
     case ALGO_LZ4: {
         if (lz4_format == LZ4_FORMAT_FRAME || is_lz4_frame_magic(src, slen)) {
@@ -1878,17 +2173,26 @@ static VALUE compress_decompress(int argc, VALUE *argv, VALUE self) {
 
         size_t total_orig = 0;
         size_t scan_pos = 0;
+        int saw_end = 0;
         while (scan_pos + 4 <= slen) {
             uint32_t orig_size = read_le_u32(src + scan_pos);
-            if (orig_size == 0)
-                break;
+            if (orig_size == 0) {
+                scan_pos += 4;
+                saw_end = 1;
+                continue;
+            }
+            if (saw_end && lz4_is_legacy_empty_tail(src + scan_pos, slen - scan_pos)) {
+                scan_pos += LZ4_LEGACY_EMPTY_TAIL_LEN;
+                continue;
+            }
+            saw_end = 0;
             if (scan_pos + 8 > slen)
                 rb_raise(eDataError, "lz4: truncated block header");
             uint32_t comp_size = read_le_u32(src + scan_pos + 4);
+            if (lz4_block_header_invalid(orig_size, comp_size, 256U * 1024 * 1024))
+                rb_raise(eDataError, "lz4: invalid block size");
             if (scan_pos + 8 + comp_size > slen)
                 rb_raise(eDataError, "lz4: truncated block data");
-            if (orig_size > 256 * 1024 * 1024)
-                rb_raise(eDataError, "lz4: block too large (%u)", orig_size);
             total_orig = checked_add_size(total_orig, orig_size,
                                           "decompressed output exceeds representable size");
             if (total_orig > limits.max_output_size)
@@ -1896,6 +2200,10 @@ static VALUE compress_decompress(int argc, VALUE *argv, VALUE self) {
                          limits.max_output_size);
             scan_pos += 8 + comp_size;
         }
+        if (scan_pos != slen)
+            rb_raise(eDataError, "lz4: trailing data");
+        if (!saw_end)
+            rb_raise(eDataError, "lz4: missing end marker");
 
         enforce_output_and_ratio_limits(total_orig, slen, limits.max_output_size,
                                         limits.max_ratio_enabled, limits.max_ratio);
@@ -1938,9 +2246,10 @@ static VALUE compress_decompress(int argc, VALUE *argv, VALUE self) {
         if (!dec)
             rb_raise(eMemError, "brotli: failed to create decoder");
 
-        if (dict) {
-            BrotliDecoderAttachDictionary(dec, BROTLI_SHARED_DICTIONARY_RAW, dict->size,
-                                          dict->data);
+        if (dict && !BrotliDecoderAttachDictionary(dec, BROTLI_SHARED_DICTIONARY_RAW, dict->size,
+                                                   dict->data)) {
+            BrotliDecoderDestroyInstance(dec);
+            rb_raise(eDataError, "brotli: failed to attach dictionary");
         }
 
         VALUE dst = rb_binary_str_buf_reserve(alloc_size);
@@ -2006,10 +2315,14 @@ static VALUE compress_decompress(int argc, VALUE *argv, VALUE self) {
 
         BrotliDecoderDestroyInstance(dec);
 
-        if (res != BROTLI_DECODER_RESULT_SUCCESS) {
+        if (res == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT)
+            rb_raise(eDataError, "brotli decompress: truncated input");
+        if (res != BROTLI_DECODER_RESULT_SUCCESS)
             rb_raise(eDataError, "brotli decompress failed");
-        }
+        if (available_in > 0)
+            rb_raise(eDataError, "brotli: trailing data after end of stream");
         rb_binary_str_set_len(dst, total_out);
+        rb_str_resize(dst, rb_checked_string_length(total_out));
         RB_GC_GUARD(data);
         RB_GC_GUARD(dict_val);
         return dst;
@@ -2017,6 +2330,13 @@ static VALUE compress_decompress(int argc, VALUE *argv, VALUE self) {
     }
 
     return Qnil;
+}
+
+static VALUE compress_decompress(int argc, VALUE *argv, VALUE self) {
+    VALUE data, opts;
+    scan_one_required_keywords(argc, argv, &data, &opts);
+    StringValue(data);
+    return mc_with_pinned_data(self, data, opts, compress_decompress_body);
 }
 
 static uint32_t crc32_tables[8][256];
@@ -2165,7 +2485,6 @@ _Static_assert(LZ4_RING_BUFFER_TOTAL == 2 * LZ4_RING_BUFFER_SIZE,
                "ring buffer total must be exactly twice the window size");
 
 typedef struct {
-    int *active;
     VALUE self;
     VALUE argument;
     VALUE (*operation)(VALUE, VALUE);
@@ -2176,22 +2495,51 @@ static VALUE stream_operation_body(VALUE opaque) {
     return call->operation(call->self, call->argument);
 }
 
-static VALUE stream_operation_ensure(VALUE opaque) {
-    stream_operation_t *call = (stream_operation_t *)(uintptr_t)opaque;
-    *call->active = 0;
-    return Qnil;
+typedef enum {
+    STREAM_OP_WRITE = 0,
+    STREAM_OP_DATA = 1,
+    STREAM_OP_RESET = 2,
+    STREAM_OP_CLOSE = 3,
+} stream_op_kind_t;
+
+static VALUE stream_string_value(VALUE value) {
+    StringValue(value);
+    return value;
 }
 
-static VALUE stream_operation_call(int *active, VALUE self, VALUE argument,
-                                   VALUE (*operation)(VALUE, VALUE)) {
-    if (*active)
-        rb_raise(eStreamError, "stream operation already in progress");
+static VALUE stream_operation_call(int *active, int *broken, stream_op_kind_t kind, VALUE self,
+                                   VALUE argument, VALUE (*operation)(VALUE, VALUE)) {
+    int state = 0;
+    VALUE result;
 
-    stream_operation_t call = {
-        .active = active, .self = self, .argument = argument, .operation = operation};
-    *active = 1;
-    VALUE result = rb_ensure(stream_operation_body, (VALUE)(uintptr_t)&call,
-                             stream_operation_ensure, (VALUE)(uintptr_t)&call);
+    if (!MC_TRY_ACQUIRE(active))
+        rb_raise(eStreamError, "stream operation already in progress");
+    if ((kind == STREAM_OP_WRITE || kind == STREAM_OP_DATA) && *broken) {
+        MC_RELEASE_FLAG(active);
+        rb_raise(eStreamError,
+                 "stream is unusable after an interrupted or failed operation; call reset");
+    }
+    if (kind == STREAM_OP_WRITE) {
+        argument = rb_protect(stream_string_value, argument, &state);
+        if (state) {
+            MC_RELEASE_FLAG(active);
+            rb_jump_tag(state);
+        }
+    }
+
+    stream_operation_t call = {.self = self, .argument = argument, .operation = operation};
+    result = rb_protect(stream_operation_body, (VALUE)(uintptr_t)&call, &state);
+    if (state) {
+        VALUE err = rb_errinfo();
+        int precondition = RTEST(err) && RTEST(rb_obj_is_kind_of(err, eStreamError));
+        if (kind != STREAM_OP_CLOSE && !precondition)
+            *broken = 1;
+        MC_RELEASE_FLAG(active);
+        rb_jump_tag(state);
+    }
+    if (kind == STREAM_OP_RESET || kind == STREAM_OP_CLOSE)
+        *broken = 0;
+    MC_RELEASE_FLAG(active);
     RB_GC_GUARD(self);
     RB_GC_GUARD(argument);
     return result;
@@ -2203,12 +2551,15 @@ typedef struct {
     int closed;
     int finished;
     int operation_active;
+    int broken;
 
     union {
         ZSTD_CStream *zstd;
         BrotliEncoderState *brotli;
         LZ4_stream_t *lz4;
     } ctx;
+
+    BrotliEncoderPreparedDictionary *brotli_pd;
 
     struct {
         char *buf;
@@ -2219,22 +2570,22 @@ typedef struct {
 
 static void deflater_free(void *ptr) {
     deflater_t *d = (deflater_t *)ptr;
-    if (!d->closed) {
-        switch (d->algo) {
-        case ALGO_ZSTD:
-            if (d->ctx.zstd)
-                ZSTD_freeCStream(d->ctx.zstd);
-            break;
-        case ALGO_BROTLI:
-            if (d->ctx.brotli)
-                BrotliEncoderDestroyInstance(d->ctx.brotli);
-            break;
-        case ALGO_LZ4:
-            if (d->ctx.lz4)
-                LZ4_freeStream(d->ctx.lz4);
-            break;
-        }
+    switch (d->algo) {
+    case ALGO_ZSTD:
+        if (d->ctx.zstd)
+            ZSTD_freeCStream(d->ctx.zstd);
+        break;
+    case ALGO_BROTLI:
+        if (d->ctx.brotli)
+            BrotliEncoderDestroyInstance(d->ctx.brotli);
+        break;
+    case ALGO_LZ4:
+        if (d->ctx.lz4)
+            LZ4_freeStream(d->ctx.lz4);
+        break;
     }
+    if (d->brotli_pd)
+        BrotliEncoderDestroyPreparedDictionary(d->brotli_pd);
     if (d->lz4_ring.buf)
         xfree(d->lz4_ring.buf);
     xfree(d);
@@ -2276,6 +2627,67 @@ static VALUE deflater_alloc(VALUE klass) {
     return TypedData_Wrap_Struct(klass, &deflater_type, d);
 }
 
+static ZSTD_CStream *deflater_build_zstd(const deflater_t *d, const dictionary_t *dict) {
+    ZSTD_CStream *cs = ZSTD_createCStream();
+    size_t r;
+    if (!cs)
+        rb_raise(eMemError, "zstd: failed to create stream");
+    if (dict) {
+        ZSTD_CCtx_reset(cs, ZSTD_reset_session_only);
+        ZSTD_CCtx_setParameter(cs, ZSTD_c_compressionLevel, d->level);
+        r = ZSTD_CCtx_loadDictionary(cs, dict->data, dict->size);
+        if (ZSTD_isError(r)) {
+            ZSTD_freeCStream(cs);
+            rb_raise(eError, "zstd dict load: %s", ZSTD_getErrorName(r));
+        }
+    } else {
+        r = ZSTD_initCStream(cs, d->level);
+        if (ZSTD_isError(r)) {
+            ZSTD_freeCStream(cs);
+            rb_raise(eError, "zstd init: %s", ZSTD_getErrorName(r));
+        }
+    }
+    return cs;
+}
+
+static BrotliEncoderState *deflater_build_brotli(deflater_t *d, const dictionary_t *dict) {
+    BrotliEncoderState *enc = BrotliEncoderCreateInstance(NULL, NULL, NULL);
+    if (!enc)
+        rb_raise(eMemError, "brotli: failed to create encoder");
+    if (!BrotliEncoderSetParameter(enc, BROTLI_PARAM_QUALITY, d->level)) {
+        BrotliEncoderDestroyInstance(enc);
+        rb_raise(eError, "brotli: failed to set quality parameter");
+    }
+    if (dict) {
+        if (!d->brotli_pd) {
+            d->brotli_pd =
+                BrotliEncoderPrepareDictionary(BROTLI_SHARED_DICTIONARY_RAW, dict->size, dict->data,
+                                               BROTLI_MAX_QUALITY, NULL, NULL, NULL);
+            if (!d->brotli_pd) {
+                BrotliEncoderDestroyInstance(enc);
+                rb_raise(eMemError, "brotli: failed to prepare dictionary");
+            }
+        }
+        if (!BrotliEncoderAttachPreparedDictionary(enc, d->brotli_pd)) {
+            BrotliEncoderDestroyInstance(enc);
+            rb_raise(eError, "brotli: failed to attach dictionary");
+        }
+    }
+    return enc;
+}
+
+static inline int deflater_ctx_ready(const deflater_t *d) {
+    switch (d->algo) {
+    case ALGO_ZSTD:
+        return d->ctx.zstd != NULL;
+    case ALGO_BROTLI:
+        return d->ctx.brotli != NULL;
+    case ALGO_LZ4:
+        return d->lz4_ring.buf != NULL;
+    }
+    return 0;
+}
+
 static VALUE deflater_initialize(int argc, VALUE *argv, VALUE self) {
     VALUE opts;
     scan_zero_required_keywords(argc, argv, &opts);
@@ -2306,52 +2718,12 @@ static VALUE deflater_initialize(int argc, VALUE *argv, VALUE self) {
     }
 
     switch (d->algo) {
-    case ALGO_ZSTD: {
-        d->ctx.zstd = ZSTD_createCStream();
-        if (!d->ctx.zstd)
-            rb_raise(eMemError, "zstd: failed to create stream");
-
-        if (dict) {
-            ZSTD_CCtx_reset(d->ctx.zstd, ZSTD_reset_session_only);
-            ZSTD_CCtx_setParameter(d->ctx.zstd, ZSTD_c_compressionLevel, d->level);
-            size_t r = ZSTD_CCtx_loadDictionary(d->ctx.zstd, dict->data, dict->size);
-            if (ZSTD_isError(r))
-                rb_raise(eError, "zstd dict load: %s", ZSTD_getErrorName(r));
-        } else {
-            size_t r = ZSTD_initCStream(d->ctx.zstd, d->level);
-            if (ZSTD_isError(r))
-                rb_raise(eError, "zstd init: %s", ZSTD_getErrorName(r));
-        }
+    case ALGO_ZSTD:
+        d->ctx.zstd = deflater_build_zstd(d, dict);
         break;
-    }
-    case ALGO_BROTLI: {
-        d->ctx.brotli = BrotliEncoderCreateInstance(NULL, NULL, NULL);
-        if (!d->ctx.brotli)
-            rb_raise(eMemError, "brotli: failed to create encoder");
-        if (!BrotliEncoderSetParameter(d->ctx.brotli, BROTLI_PARAM_QUALITY, d->level)) {
-            BrotliEncoderDestroyInstance(d->ctx.brotli);
-            d->ctx.brotli = NULL;
-            rb_raise(eError, "brotli: failed to set quality parameter");
-        }
-        if (dict) {
-            BrotliEncoderPreparedDictionary *pd =
-                BrotliEncoderPrepareDictionary(BROTLI_SHARED_DICTIONARY_RAW, dict->size, dict->data,
-                                               BROTLI_MAX_QUALITY, NULL, NULL, NULL);
-            if (!pd) {
-                BrotliEncoderDestroyInstance(d->ctx.brotli);
-                d->ctx.brotli = NULL;
-                rb_raise(eMemError, "brotli: failed to prepare dictionary");
-            }
-            if (!BrotliEncoderAttachPreparedDictionary(d->ctx.brotli, pd)) {
-                BrotliEncoderDestroyPreparedDictionary(pd);
-                BrotliEncoderDestroyInstance(d->ctx.brotli);
-                d->ctx.brotli = NULL;
-                rb_raise(eError, "brotli: failed to attach dictionary");
-            }
-            BrotliEncoderDestroyPreparedDictionary(pd);
-        }
+    case ALGO_BROTLI:
+        d->ctx.brotli = deflater_build_brotli(d, dict);
         break;
-    }
     case ALGO_LZ4: {
         d->ctx.lz4 = LZ4_createStream();
         if (!d->ctx.lz4)
@@ -2380,10 +2752,6 @@ static VALUE lz4_compress_ring_block(deflater_t *d) {
 
     write_le_u32((uint8_t *)out, (uint32_t)src_size);
 
-    /* Keep blocks independently decodable. Switching to LZ4_*_continue would
-     * require a coordinated format/decoder change that preserves dictionaries
-     * across blocks.
-     */
     int csize;
     if (d->level > 1) {
         csize = LZ4_compress_HC(block_start, out + 8, src_size, bound, d->level);
@@ -2405,10 +2773,10 @@ static VALUE lz4_compress_ring_block(deflater_t *d) {
     return output;
 }
 
-static VALUE deflater_write_impl(VALUE self, VALUE chunk) {
+static VALUE deflater_write_body(VALUE self, VALUE chunk) {
     deflater_t *d;
     TypedData_Get_Struct(self, deflater_t, &deflater_type, d);
-    if (d->closed)
+    if (d->closed || !deflater_ctx_ready(d))
         rb_raise(eStreamError, "stream is closed");
     if (d->finished)
         rb_raise(eStreamError, "stream is already finished");
@@ -2595,17 +2963,23 @@ static VALUE deflater_write_impl(VALUE self, VALUE chunk) {
     return rb_binary_str_new("", 0);
 }
 
+static VALUE deflater_write_impl(VALUE self, VALUE chunk) {
+    StringValue(chunk);
+    return mc_with_pinned_pair(self, chunk, deflater_write_body);
+}
+
 static VALUE deflater_write(VALUE self, VALUE chunk) {
     deflater_t *d;
     TypedData_Get_Struct(self, deflater_t, &deflater_type, d);
-    return stream_operation_call(&d->operation_active, self, chunk, deflater_write_impl);
+    return stream_operation_call(&d->operation_active, &d->broken, STREAM_OP_WRITE, self, chunk,
+                                 deflater_write_impl);
 }
 
 static VALUE deflater_flush_impl(VALUE self, VALUE unused) {
     (void)unused;
     deflater_t *d;
     TypedData_Get_Struct(self, deflater_t, &deflater_type, d);
-    if (d->closed)
+    if (d->closed || !deflater_ctx_ready(d))
         rb_raise(eStreamError, "stream is closed");
     if (d->finished)
         rb_raise(eStreamError, "stream is already finished");
@@ -2675,14 +3049,15 @@ static VALUE deflater_flush_impl(VALUE self, VALUE unused) {
 static VALUE deflater_flush(VALUE self) {
     deflater_t *d;
     TypedData_Get_Struct(self, deflater_t, &deflater_type, d);
-    return stream_operation_call(&d->operation_active, self, Qnil, deflater_flush_impl);
+    return stream_operation_call(&d->operation_active, &d->broken, STREAM_OP_DATA, self, Qnil,
+                                 deflater_flush_impl);
 }
 
 static VALUE deflater_finish_impl(VALUE self, VALUE unused) {
     (void)unused;
     deflater_t *d;
     TypedData_Get_Struct(self, deflater_t, &deflater_type, d);
-    if (d->closed)
+    if (d->closed || !deflater_ctx_ready(d))
         rb_raise(eStreamError, "stream is closed");
     if (d->finished)
         return rb_binary_str_new("", 0);
@@ -2783,7 +3158,8 @@ static VALUE deflater_finish_impl(VALUE self, VALUE unused) {
 static VALUE deflater_finish(VALUE self) {
     deflater_t *d;
     TypedData_Get_Struct(self, deflater_t, &deflater_type, d);
-    return stream_operation_call(&d->operation_active, self, Qnil, deflater_finish_impl);
+    return stream_operation_call(&d->operation_active, &d->broken, STREAM_OP_DATA, self, Qnil,
+                                 deflater_finish_impl);
 }
 
 static VALUE deflater_reset_impl(VALUE self, VALUE unused) {
@@ -2799,7 +3175,9 @@ static VALUE deflater_reset_impl(VALUE self, VALUE unused) {
 
     switch (d->algo) {
     case ALGO_ZSTD:
-        if (d->ctx.zstd) {
+        if (!d->ctx.zstd) {
+            d->ctx.zstd = deflater_build_zstd(d, dict);
+        } else {
             ZSTD_CCtx_reset(d->ctx.zstd, ZSTD_reset_session_only);
             ZSTD_CCtx_setParameter(d->ctx.zstd, ZSTD_c_compressionLevel, d->level);
             if (dict) {
@@ -2809,31 +3187,20 @@ static VALUE deflater_reset_impl(VALUE self, VALUE unused) {
             }
         }
         break;
-    case ALGO_BROTLI:
-        if (d->ctx.brotli) {
+    case ALGO_BROTLI: {
+        BrotliEncoderState *fresh = deflater_build_brotli(d, dict);
+        if (d->ctx.brotli)
             BrotliEncoderDestroyInstance(d->ctx.brotli);
-            d->ctx.brotli = BrotliEncoderCreateInstance(NULL, NULL, NULL);
-            if (!d->ctx.brotli)
-                rb_raise(eMemError, "brotli: failed to recreate encoder");
-            if (!BrotliEncoderSetParameter(d->ctx.brotli, BROTLI_PARAM_QUALITY, d->level))
-                rb_raise(eError, "brotli: failed to set quality on reset");
-            if (dict) {
-                BrotliEncoderPreparedDictionary *pd = BrotliEncoderPrepareDictionary(
-                    BROTLI_SHARED_DICTIONARY_RAW, dict->size, dict->data, BROTLI_MAX_QUALITY, NULL,
-                    NULL, NULL);
-                if (!pd)
-                    rb_raise(eMemError, "brotli: failed to prepare dictionary on reset");
-                if (!BrotliEncoderAttachPreparedDictionary(d->ctx.brotli, pd)) {
-                    BrotliEncoderDestroyPreparedDictionary(pd);
-                    rb_raise(eError, "brotli: failed to reattach dictionary on reset");
-                }
-                BrotliEncoderDestroyPreparedDictionary(pd);
-            }
-        }
+        d->ctx.brotli = fresh;
         break;
+    }
     case ALGO_LZ4:
-        if (d->ctx.lz4)
-            LZ4_resetStream(d->ctx.lz4);
+        if (!d->ctx.lz4) {
+            d->ctx.lz4 = LZ4_createStream();
+            if (!d->ctx.lz4)
+                rb_raise(eMemError, "lz4: failed to create stream");
+        }
+        LZ4_resetStream(d->ctx.lz4);
         d->lz4_ring.ring_offset = 0;
         d->lz4_ring.pending = 0;
         break;
@@ -2846,7 +3213,8 @@ static VALUE deflater_reset_impl(VALUE self, VALUE unused) {
 static VALUE deflater_reset(VALUE self) {
     deflater_t *d;
     TypedData_Get_Struct(self, deflater_t, &deflater_type, d);
-    return stream_operation_call(&d->operation_active, self, Qnil, deflater_reset_impl);
+    return stream_operation_call(&d->operation_active, &d->broken, STREAM_OP_RESET, self, Qnil,
+                                 deflater_reset_impl);
 }
 
 static VALUE deflater_close_impl(VALUE self, VALUE unused) {
@@ -2883,7 +3251,8 @@ static VALUE deflater_close_impl(VALUE self, VALUE unused) {
 static VALUE deflater_close(VALUE self) {
     deflater_t *d;
     TypedData_Get_Struct(self, deflater_t, &deflater_type, d);
-    return stream_operation_call(&d->operation_active, self, Qnil, deflater_close_impl);
+    return stream_operation_call(&d->operation_active, &d->broken, STREAM_OP_CLOSE, self, Qnil,
+                                 deflater_close_impl);
 }
 
 static VALUE deflater_closed_p(VALUE self) {
@@ -2897,6 +3266,7 @@ typedef struct {
     int closed;
     int finished;
     int operation_active;
+    int broken;
     int stream_open;
     int lz4_ended;
     size_t max_output_size;
@@ -2920,19 +3290,17 @@ typedef struct {
 
 static void inflater_free(void *ptr) {
     inflater_t *inf = (inflater_t *)ptr;
-    if (!inf->closed) {
-        switch (inf->algo) {
-        case ALGO_ZSTD:
-            if (inf->ctx.zstd)
-                ZSTD_freeDStream(inf->ctx.zstd);
-            break;
-        case ALGO_BROTLI:
-            if (inf->ctx.brotli)
-                BrotliDecoderDestroyInstance(inf->ctx.brotli);
-            break;
-        case ALGO_LZ4:
-            break;
-        }
+    switch (inf->algo) {
+    case ALGO_ZSTD:
+        if (inf->ctx.zstd)
+            ZSTD_freeDStream(inf->ctx.zstd);
+        break;
+    case ALGO_BROTLI:
+        if (inf->ctx.brotli)
+            BrotliDecoderDestroyInstance(inf->ctx.brotli);
+        break;
+    case ALGO_LZ4:
+        break;
     }
     if (inf->lz4_buf.buf)
         xfree(inf->lz4_buf.buf);
@@ -2974,6 +3342,47 @@ static VALUE inflater_alloc(VALUE klass) {
     return TypedData_Wrap_Struct(klass, &inflater_type, inf);
 }
 
+static ZSTD_DStream *inflater_build_zstd(const dictionary_t *dict) {
+    ZSTD_DStream *ds = ZSTD_createDStream();
+    if (!ds)
+        rb_raise(eMemError, "zstd: failed to create dstream");
+    if (dict) {
+        ZSTD_DCtx_reset(ds, ZSTD_reset_session_only);
+        size_t r = ZSTD_DCtx_loadDictionary(ds, dict->data, dict->size);
+        if (ZSTD_isError(r)) {
+            ZSTD_freeDStream(ds);
+            rb_raise(eError, "zstd dict load: %s", ZSTD_getErrorName(r));
+        }
+    } else {
+        ZSTD_initDStream(ds);
+    }
+    return ds;
+}
+
+static BrotliDecoderState *inflater_build_brotli(const dictionary_t *dict) {
+    BrotliDecoderState *dec = BrotliDecoderCreateInstance(NULL, NULL, NULL);
+    if (!dec)
+        rb_raise(eMemError, "brotli: failed to create decoder");
+    if (dict &&
+        !BrotliDecoderAttachDictionary(dec, BROTLI_SHARED_DICTIONARY_RAW, dict->size, dict->data)) {
+        BrotliDecoderDestroyInstance(dec);
+        rb_raise(eDataError, "brotli: failed to attach dictionary");
+    }
+    return dec;
+}
+
+static inline int inflater_ctx_ready(const inflater_t *inf) {
+    switch (inf->algo) {
+    case ALGO_ZSTD:
+        return inf->ctx.zstd != NULL;
+    case ALGO_BROTLI:
+        return inf->ctx.brotli != NULL;
+    case ALGO_LZ4:
+        return inf->lz4_buf.buf != NULL;
+    }
+    return 0;
+}
+
 static VALUE inflater_initialize(int argc, VALUE *argv, VALUE self) {
     VALUE opts;
     scan_zero_required_keywords(argc, argv, &opts);
@@ -3010,26 +3419,10 @@ static VALUE inflater_initialize(int argc, VALUE *argv, VALUE self) {
 
     switch (inf->algo) {
     case ALGO_ZSTD:
-        inf->ctx.zstd = ZSTD_createDStream();
-        if (!inf->ctx.zstd)
-            rb_raise(eMemError, "zstd: failed to create dstream");
-        if (dict) {
-            ZSTD_DCtx_reset(inf->ctx.zstd, ZSTD_reset_session_only);
-            size_t r = ZSTD_DCtx_loadDictionary(inf->ctx.zstd, dict->data, dict->size);
-            if (ZSTD_isError(r))
-                rb_raise(eError, "zstd dict load: %s", ZSTD_getErrorName(r));
-        } else {
-            ZSTD_initDStream(inf->ctx.zstd);
-        }
+        inf->ctx.zstd = inflater_build_zstd(dict);
         break;
     case ALGO_BROTLI:
-        inf->ctx.brotli = BrotliDecoderCreateInstance(NULL, NULL, NULL);
-        if (!inf->ctx.brotli)
-            rb_raise(eMemError, "brotli: failed to create decoder");
-        if (dict) {
-            BrotliDecoderAttachDictionary(inf->ctx.brotli, BROTLI_SHARED_DICTIONARY_RAW, dict->size,
-                                          dict->data);
-        }
+        inf->ctx.brotli = inflater_build_brotli(dict);
         break;
     case ALGO_LZ4:
         inf->lz4_buf.cap = 16 * 1024;
@@ -3042,10 +3435,42 @@ static VALUE inflater_initialize(int argc, VALUE *argv, VALUE self) {
     return self;
 }
 
-static VALUE inflater_write_impl(VALUE self, VALUE chunk) {
+static size_t lz4_stream_buf_append(inflater_t *inf, const char *src, size_t slen, size_t pos) {
+    size_t data_len;
+    size_t needed;
+    if (slen == 0)
+        return pos;
+
+    data_len = inf->lz4_buf.len - inf->lz4_buf.offset;
+    needed = checked_add_size(data_len, slen, "lz4 stream input buffer exceeds representable size");
+    if (needed > inf->lz4_buf.cap) {
+        size_t new_cap = needed > SIZE_MAX / 2 ? needed : needed * 2;
+        char *new_buf = ALLOC_N(char, new_cap);
+        if (data_len > 0)
+            memcpy(new_buf, inf->lz4_buf.buf + inf->lz4_buf.offset, data_len);
+        xfree(inf->lz4_buf.buf);
+        pos -= inf->lz4_buf.offset;
+        inf->lz4_buf.buf = new_buf;
+        inf->lz4_buf.offset = 0;
+        inf->lz4_buf.len = data_len;
+        inf->lz4_buf.cap = new_cap;
+    } else if (inf->lz4_buf.offset > 0 && inf->lz4_buf.offset > inf->lz4_buf.cap / 2) {
+        if (data_len > 0)
+            memmove(inf->lz4_buf.buf, inf->lz4_buf.buf + inf->lz4_buf.offset, data_len);
+        pos -= inf->lz4_buf.offset;
+        inf->lz4_buf.offset = 0;
+        inf->lz4_buf.len = data_len;
+    }
+
+    memcpy(inf->lz4_buf.buf + inf->lz4_buf.len, src, slen);
+    inf->lz4_buf.len += slen;
+    return pos;
+}
+
+static VALUE inflater_write_body(VALUE self, VALUE chunk) {
     inflater_t *inf;
     TypedData_Get_Struct(self, inflater_t, &inflater_type, inf);
-    if (inf->closed)
+    if (inf->closed || !inflater_ctx_ready(inf))
         rb_raise(eStreamError, "stream is closed");
     StringValue(chunk);
 
@@ -3062,8 +3487,7 @@ static VALUE inflater_write_impl(VALUE self, VALUE chunk) {
         ZSTD_inBuffer input = {src, slen, 0};
         size_t out_cap = ZSTD_DStreamOutSize();
         size_t result_cap = out_cap > slen * 2 ? out_cap : slen * 2;
-        size_t hard_limit =
-            inf->max_output_size == SIZE_MAX ? SIZE_MAX : inf->max_output_size + 1;
+        size_t hard_limit = inf->max_output_size == SIZE_MAX ? SIZE_MAX : inf->max_output_size + 1;
         size_t remaining_total_budget =
             hard_limit > inf->total_output ? hard_limit - inf->total_output : 0;
         if (remaining_total_budget == 0)
@@ -3137,8 +3561,9 @@ static VALUE inflater_write_impl(VALUE self, VALUE chunk) {
     case ALGO_BROTLI: {
         size_t available_in = slen;
         const uint8_t *next_in = (const uint8_t *)src;
+        size_t hard_limit = inf->max_output_size == SIZE_MAX ? SIZE_MAX : inf->max_output_size + 1;
         size_t remaining_total_budget =
-            inf->max_output_size > inf->total_output ? inf->max_output_size - inf->total_output : 0;
+            hard_limit > inf->total_output ? hard_limit - inf->total_output : 0;
         if (remaining_total_budget == 0)
             rb_raise(eDataError, "decompressed output exceeds limit (%zu bytes)",
                      inf->max_output_size);
@@ -3202,8 +3627,11 @@ static VALUE inflater_write_impl(VALUE self, VALUE chunk) {
                 memcpy(RSTRING_PTR(result) + result_len, out_data, out_size);
                 result_len += out_size;
             }
-            if (res == BROTLI_DECODER_RESULT_SUCCESS)
+            if (res == BROTLI_DECODER_RESULT_SUCCESS) {
+                if (available_in > 0)
+                    rb_raise(eDataError, "brotli: trailing data after end of stream");
                 break;
+            }
             if (res == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT && available_in == 0)
                 break;
         }
@@ -3216,80 +3644,122 @@ static VALUE inflater_write_impl(VALUE self, VALUE chunk) {
         return result;
     }
     case ALGO_LZ4: {
-        size_t data_len = inf->lz4_buf.len - inf->lz4_buf.offset;
-        size_t needed =
-            checked_add_size(data_len, slen, "lz4 stream input buffer exceeds representable size");
-
-        if (needed > inf->lz4_buf.cap) {
-            size_t new_cap = needed > SIZE_MAX / 2 ? needed : needed * 2;
-            if (inf->lz4_buf.offset > 0) {
-                char *new_buf = ALLOC_N(char, new_cap);
-                if (data_len > 0)
-                    memcpy(new_buf, inf->lz4_buf.buf + inf->lz4_buf.offset, data_len);
-                xfree(inf->lz4_buf.buf);
-                inf->lz4_buf.buf = new_buf;
-                inf->lz4_buf.offset = 0;
-                inf->lz4_buf.len = data_len;
-                inf->lz4_buf.cap = new_cap;
-            } else {
-                REALLOC_N(inf->lz4_buf.buf, char, new_cap);
-                inf->lz4_buf.cap = new_cap;
-            }
-        } else if (inf->lz4_buf.offset > inf->lz4_buf.cap / 2) {
-            if (data_len > 0)
-                memmove(inf->lz4_buf.buf, inf->lz4_buf.buf + inf->lz4_buf.offset, data_len);
-            inf->lz4_buf.offset = 0;
-            inf->lz4_buf.len = data_len;
-        }
-
-        memcpy(inf->lz4_buf.buf + inf->lz4_buf.len, src, slen);
-        inf->lz4_buf.len += slen;
-
+        enum { LZ4_STREAM_MAX_ORIG = 64U * 1024 * 1024 };
+        const char *chunk_bytes = src;
+        size_t in_pos = 0;
+        size_t pos = inf->lz4_buf.offset;
+        int ended = inf->lz4_ended;
+        int open = inf->stream_open;
+        size_t hard_limit = inf->max_output_size == SIZE_MAX ? SIZE_MAX : inf->max_output_size + 1;
         size_t remaining_total_budget =
-            inf->max_output_size > inf->total_output ? inf->max_output_size - inf->total_output : 0;
-        if (remaining_total_budget == 0)
-            rb_raise(eDataError, "decompressed output exceeds limit (%zu bytes)",
-                     inf->max_output_size);
-        size_t result_cap = slen * 4;
-        if (result_cap < 256)
-            result_cap = 256;
-        if (result_cap > remaining_total_budget)
-            result_cap = remaining_total_budget;
-        VALUE result = rb_binary_str_buf_new(result_cap);
+            hard_limit > inf->total_output ? hard_limit - inf->total_output : 0;
+        size_t result_cap;
+        VALUE result;
         size_t result_len = 0;
         int use_fiber = has_fiber_scheduler();
         size_t fiber_counter = 0;
 
-        if (!inf->lz4_ended)
-            inf->stream_open = 1;
+        if (remaining_total_budget == 0)
+            rb_raise(eDataError, "decompressed output exceeds limit (%zu bytes)",
+                     inf->max_output_size);
+        result_cap = slen * 4;
+        if (result_cap < 256)
+            result_cap = 256;
+        if (result_cap > remaining_total_budget)
+            result_cap = remaining_total_budget;
+        result = rb_binary_str_buf_new(result_cap);
 
-        size_t pos = inf->lz4_buf.offset;
-        while (pos + 4 <= inf->lz4_buf.len) {
-            const uint8_t *p = (const uint8_t *)(inf->lz4_buf.buf + pos);
-            uint32_t orig_size = read_le_u32(p);
-            if (orig_size == 0) {
-                inf->finished = 1;
-                inf->lz4_ended = 1;
-                inf->stream_open = 0;
-                pos += 4;
-                break;
+        if (!ended)
+            open = 1;
+
+        for (;;) {
+            size_t buffered = inf->lz4_buf.len - pos;
+            const uint8_t *p;
+            uint32_t orig_size;
+            uint32_t comp_size;
+            size_t block_total;
+            size_t total_output;
+            size_t total_input;
+            int dsize;
+
+            if (buffered < 4) {
+                size_t take;
+                if (in_pos >= slen)
+                    break;
+                take = 4 - buffered;
+                if (take > slen - in_pos)
+                    take = slen - in_pos;
+                pos = lz4_stream_buf_append(inf, chunk_bytes + in_pos, take, pos);
+                in_pos += take;
+                continue;
             }
-            if (pos + 8 > inf->lz4_buf.len)
-                break;
-            uint32_t comp_size = read_le_u32(p + 4);
-            if (pos + 8 + comp_size > inf->lz4_buf.len)
-                break;
-            if (orig_size > 64 * 1024 * 1024)
-                rb_raise(eDataError, "lz4 stream: block too large (%u)", orig_size);
 
-            size_t total_output =
+            p = (const uint8_t *)(inf->lz4_buf.buf + pos);
+            orig_size = read_le_u32(p);
+            if (orig_size == 0) {
+                ended = 1;
+                open = 0;
+                pos += 4;
+                continue;
+            }
+
+            if (ended && orig_size == 1) {
+                if (buffered < LZ4_LEGACY_EMPTY_TAIL_LEN) {
+                    size_t take;
+                    if (in_pos >= slen)
+                        break;
+                    take = LZ4_LEGACY_EMPTY_TAIL_LEN - buffered;
+                    if (take > slen - in_pos)
+                        take = slen - in_pos;
+                    pos = lz4_stream_buf_append(inf, chunk_bytes + in_pos, take, pos);
+                    in_pos += take;
+                    continue;
+                }
+                if (lz4_is_legacy_empty_tail(p, buffered)) {
+                    pos += LZ4_LEGACY_EMPTY_TAIL_LEN;
+                    continue;
+                }
+            }
+
+            if (buffered < 8) {
+                size_t take;
+                if (in_pos >= slen)
+                    break;
+                take = 8 - buffered;
+                if (take > slen - in_pos)
+                    take = slen - in_pos;
+                pos = lz4_stream_buf_append(inf, chunk_bytes + in_pos, take, pos);
+                in_pos += take;
+                continue;
+            }
+
+            comp_size = read_le_u32(p + 4);
+            if (lz4_block_header_invalid(orig_size, comp_size, LZ4_STREAM_MAX_ORIG))
+                rb_raise(eDataError, "lz4: invalid block size");
+
+            ended = 0;
+            open = 1;
+            block_total = 8 + (size_t)comp_size;
+            if (buffered < block_total) {
+                size_t take;
+                if (in_pos >= slen)
+                    break;
+                take = block_total - buffered;
+                if (take > slen - in_pos)
+                    take = slen - in_pos;
+                pos = lz4_stream_buf_append(inf, chunk_bytes + in_pos, take, pos);
+                in_pos += take;
+                continue;
+            }
+
+            total_output =
                 checked_add_size(inf->total_output,
                                  checked_add_size(result_len, orig_size,
                                                   "decompressed output exceeds representable size"),
                                  "decompressed output exceeds representable size");
-            size_t total_input = checked_add_size(
-                input_accounted_before, (pos + 8 + (size_t)comp_size) - inf->lz4_buf.offset,
-                "compressed input exceeds representable size");
+            total_input =
+                checked_add_size(input_accounted_before, (pos + block_total) - inf->lz4_buf.offset,
+                                 "compressed input exceeds representable size");
             enforce_output_and_ratio_limits(total_output, total_input, inf->max_output_size,
                                             inf->max_ratio_enabled, inf->max_ratio);
 
@@ -3298,16 +3768,14 @@ static VALUE inflater_write_impl(VALUE self, VALUE chunk) {
                 rb_str_resize(result, result_cap);
             }
 
-            int dsize =
+            dsize =
                 LZ4_decompress_safe(inf->lz4_buf.buf + pos + 8, RSTRING_PTR(result) + result_len,
                                     (int)comp_size, (int)orig_size);
-            if (dsize < 0)
+            if (dsize < 0 || (uint32_t)dsize != orig_size)
                 rb_raise(eDataError, "lz4 stream decompress block failed");
 
-            result_len += dsize;
-            pos += 8 + comp_size;
-            inf->lz4_ended = 0;
-            inf->stream_open = 1;
+            result_len += (size_t)dsize;
+            pos += block_total;
             if (use_fiber) {
                 int did_yield = 0;
                 fiber_counter = fiber_maybe_yield(fiber_counter, (size_t)dsize,
@@ -3319,6 +3787,12 @@ static VALUE inflater_write_impl(VALUE self, VALUE chunk) {
         inf->total_input = checked_add_size(input_accounted_before, pos - inf->lz4_buf.offset,
                                             "compressed input exceeds representable size");
         inf->lz4_buf.offset = pos;
+        if (inf->lz4_buf.offset == inf->lz4_buf.len) {
+            inf->lz4_buf.offset = 0;
+            inf->lz4_buf.len = 0;
+        }
+        inf->lz4_ended = ended;
+        inf->stream_open = open;
         inf->total_output = checked_add_size(inf->total_output, result_len,
                                              "decompressed output exceeds representable size");
         rb_binary_str_set_len(result, result_len);
@@ -3329,10 +3803,16 @@ static VALUE inflater_write_impl(VALUE self, VALUE chunk) {
     return rb_binary_str_new("", 0);
 }
 
+static VALUE inflater_write_impl(VALUE self, VALUE chunk) {
+    StringValue(chunk);
+    return mc_with_pinned_pair(self, chunk, inflater_write_body);
+}
+
 static VALUE inflater_write(VALUE self, VALUE chunk) {
     inflater_t *inf;
     TypedData_Get_Struct(self, inflater_t, &inflater_type, inf);
-    return stream_operation_call(&inf->operation_active, self, chunk, inflater_write_impl);
+    return stream_operation_call(&inf->operation_active, &inf->broken, STREAM_OP_WRITE, self, chunk,
+                                 inflater_write_impl);
 }
 
 static void inflater_ensure_complete(inflater_t *inf) {
@@ -3345,10 +3825,18 @@ static void inflater_ensure_complete(inflater_t *inf) {
         if (inf->total_input > 0 && !BrotliDecoderIsFinished(inf->ctx.brotli))
             rb_raise(eDataError, "brotli stream is truncated (incomplete stream)");
         break;
-    case ALGO_LZ4:
+    case ALGO_LZ4: {
+        size_t leftover = inf->lz4_buf.len - inf->lz4_buf.offset;
+        if (leftover > 0) {
+            if (inf->lz4_ended)
+                rb_raise(eDataError, "lz4: trailing data");
+            else
+                rb_raise(eDataError, "lz4 stream is truncated (incomplete block)");
+        }
         if (inf->stream_open)
             rb_raise(eDataError, "lz4 stream is truncated (missing end marker)");
         break;
+    }
     }
 }
 
@@ -3356,7 +3844,7 @@ static VALUE inflater_finish_impl(VALUE self, VALUE unused) {
     (void)unused;
     inflater_t *inf;
     TypedData_Get_Struct(self, inflater_t, &inflater_type, inf);
-    if (inf->closed)
+    if (inf->closed || !inflater_ctx_ready(inf))
         rb_raise(eStreamError, "stream is closed");
     inflater_ensure_complete(inf);
     inf->finished = 1;
@@ -3366,7 +3854,8 @@ static VALUE inflater_finish_impl(VALUE self, VALUE unused) {
 static VALUE inflater_finish(VALUE self) {
     inflater_t *inf;
     TypedData_Get_Struct(self, inflater_t, &inflater_type, inf);
-    return stream_operation_call(&inf->operation_active, self, Qnil, inflater_finish_impl);
+    return stream_operation_call(&inf->operation_active, &inf->broken, STREAM_OP_DATA, self, Qnil,
+                                 inflater_finish_impl);
 }
 
 static VALUE inflater_reset_impl(VALUE self, VALUE unused) {
@@ -3382,7 +3871,9 @@ static VALUE inflater_reset_impl(VALUE self, VALUE unused) {
 
     switch (inf->algo) {
     case ALGO_ZSTD:
-        if (inf->ctx.zstd) {
+        if (!inf->ctx.zstd) {
+            inf->ctx.zstd = inflater_build_zstd(dict);
+        } else {
             ZSTD_DCtx_reset(inf->ctx.zstd, ZSTD_reset_session_only);
             if (dict) {
                 size_t r = ZSTD_DCtx_loadDictionary(inf->ctx.zstd, dict->data, dict->size);
@@ -3391,18 +3882,13 @@ static VALUE inflater_reset_impl(VALUE self, VALUE unused) {
             }
         }
         break;
-    case ALGO_BROTLI:
-        if (inf->ctx.brotli) {
+    case ALGO_BROTLI: {
+        BrotliDecoderState *fresh = inflater_build_brotli(dict);
+        if (inf->ctx.brotli)
             BrotliDecoderDestroyInstance(inf->ctx.brotli);
-            inf->ctx.brotli = BrotliDecoderCreateInstance(NULL, NULL, NULL);
-            if (!inf->ctx.brotli)
-                rb_raise(eMemError, "brotli: failed to recreate decoder");
-            if (dict) {
-                BrotliDecoderAttachDictionary(inf->ctx.brotli, BROTLI_SHARED_DICTIONARY_RAW,
-                                              dict->size, dict->data);
-            }
-        }
+        inf->ctx.brotli = fresh;
         break;
+    }
     case ALGO_LZ4:
         inf->lz4_buf.len = 0;
         inf->lz4_buf.offset = 0;
@@ -3420,7 +3906,8 @@ static VALUE inflater_reset_impl(VALUE self, VALUE unused) {
 static VALUE inflater_reset(VALUE self) {
     inflater_t *inf;
     TypedData_Get_Struct(self, inflater_t, &inflater_type, inf);
-    return stream_operation_call(&inf->operation_active, self, Qnil, inflater_reset_impl);
+    return stream_operation_call(&inf->operation_active, &inf->broken, STREAM_OP_RESET, self, Qnil,
+                                 inflater_reset_impl);
 }
 
 static VALUE inflater_close_impl(VALUE self, VALUE unused) {
@@ -3453,7 +3940,8 @@ static VALUE inflater_close_impl(VALUE self, VALUE unused) {
 static VALUE inflater_close(VALUE self) {
     inflater_t *inf;
     TypedData_Get_Struct(self, inflater_t, &inflater_type, inf);
-    return stream_operation_call(&inf->operation_active, self, Qnil, inflater_close_impl);
+    return stream_operation_call(&inf->operation_active, &inf->broken, STREAM_OP_CLOSE, self, Qnil,
+                                 inflater_close_impl);
 }
 
 static VALUE inflater_closed_p(VALUE self) {
@@ -3496,8 +3984,7 @@ static VALUE train_dictionary_internal(VALUE samples, VALUE size_val, compress_a
                                     "MultiCompress::Dictionary.new(data, algo: :brotli)");
     }
 
-    size_t dict_capacity = NIL_P(size_val) ? 112640 /* 110 KiB, zstd default */
-                                           : NUM2SIZET(size_val);
+    size_t dict_capacity = NIL_P(size_val) ? 112640 : NUM2SIZET(size_val);
     if (dict_capacity < 256)
         rb_raise(rb_eArgError, "dictionary size must be at least 256 bytes");
 
